@@ -1,0 +1,1588 @@
+#!/bin/bash
+# ==============================================================================
+# archx — Shared Core Library (100% UEFI / GPT)
+# Single source of truth for Guided, Post-Install & Full-Auto modes
+# ==============================================================================
+
+pressanykey(){
+	echo ""
+	read -n1 -r -p "${txtpressanykey:-Appuyez sur une touche pour continuer...}"
+	echo ""
+}
+
+check_uefi_mode(){
+	if [ ! -d /sys/firmware/efi/efivars ]; then
+		clear
+		echo "=============================================================================="
+		echo " ERREUR CRITIQUE : MODE UEFI REQUIS (BIOS LEGACY NON SUPPORTÉ)"
+		echo "=============================================================================="
+		echo " archx est strictement 100% UEFI / GPT."
+		echo " Aucune variable EFI détectée dans /sys/firmware/efi/efivars."
+		echo ""
+		echo " Veuillez redémarrer votre ordinateur, désactiver CSM/Legacy BIOS"
+		echo " dans votre firmware UEFI et démarrer la clé USB en mode UEFI."
+		echo "=============================================================================="
+		exit 1
+	fi
+}
+
+connect_wifi_interactive(){
+	local dev
+	dev=$(iwctl device list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/station/ {print $1; exit}')
+	if [ -z "${dev}" ]; then
+		dev=$(ls /sys/class/net 2>/dev/null | grep -E '^wl' | head -n 1)
+	fi
+
+	if [ -n "${dev}" ] && command -v dialog >/dev/null 2>&1 && command -v iwctl >/dev/null 2>&1; then
+		dialog --backtitle "${apptitle:-archx}" --infobox "Recherche des réseaux Wi-Fi sur ${dev}..." 5 55
+		iwctl station "${dev}" scan 2>/dev/null || true
+		sleep 3
+
+		local raw_nets options=()
+		raw_nets=$(iwctl station "${dev}" get-networks 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | tail -n +5 | sed 's/^ *>//; s/^ *//' | grep -v '^$' | grep -v '^---')
+		local IFS_ORIG="${IFS}"
+		IFS=$'\n'
+		for line in ${raw_nets}; do
+			local ssid
+			ssid=$(echo "${line}" | sed -E 's/[[:space:]]+(psk|open|8021x|wep)[[:space:]]+.*$//; s/[[:space:]]+$//')
+			[ -z "${ssid}" ] && continue
+			options+=("${ssid}" "Wi-Fi (${dev})")
+		done
+		IFS="${IFS_ORIG}"
+		options+=("__MANUAL_IWCTL__" "Ouvrir le shell interactif iwctl")
+
+		local chosen_ssid
+		chosen_ssid=$(dialog --backtitle "${apptitle:-archx}" --title "Connexion Wi-Fi (${dev})" \
+			--cancel-button "Retour" --menu "Sélectionnez votre réseau Wi-Fi :" 0 0 0 \
+			"${options[@]}" 3>&1 1>&2 2>&3)
+		if [ "$?" = "0" ] && [ -n "${chosen_ssid}" ]; then
+			if [ "${chosen_ssid}" = "__MANUAL_IWCTL__" ]; then
+				clear
+				echo "Exemples iwctl : station ${dev} get-networks -> station ${dev} connect \"SSID\" -> quit"
+				iwctl || true
+			else
+				local psk
+				psk=$(dialog --backtitle "${apptitle:-archx}" --title "Mot de passe Wi-Fi" \
+					--insecure --passwordbox "Mot de passe pour « ${chosen_ssid} » (laissez vide si réseau ouvert) :" 0 0 \
+					3>&1 1>&2 2>&3)
+				if [ "$?" = "0" ]; then
+					dialog --backtitle "${apptitle:-archx}" --infobox "Connexion à « ${chosen_ssid} » en cours..." 5 60
+					if [ -n "${psk}" ]; then
+						iwctl --passphrase "${psk}" station "${dev}" connect "${chosen_ssid}" >/dev/null 2>&1 || true
+					else
+						iwctl station "${dev}" connect "${chosen_ssid}" >/dev/null 2>&1 || true
+					fi
+					sleep 4
+				fi
+			fi
+		fi
+	else
+		clear
+		echo "Exemples iwctl : station wlan0 scan -> station wlan0 get-networks -> station wlan0 connect <SSID> -> quit"
+		iwctl || true
+		sleep 3
+	fi
+}
+
+preflight_live_checks(){
+	check_uefi_mode
+
+	echo "Synchronisation de l'horloge réseau (NTP)..."
+	timedatectl set-ntp true 2>/dev/null || true
+
+	echo "Vérification de la connexion Internet..."
+	while ! curl -fsI --connect-timeout 5 https://archlinux.org >/dev/null 2>&1 && ! ping -c 1 -W 3 1.1.1.1 >/dev/null 2>&1; do
+		if command -v dialog >/dev/null 2>&1; then
+			if dialog --backtitle "${apptitle:-archx}" --title "Réseau hors ligne" \
+				--yesno "Aucune connexion Internet n'a été détectée.\n\nVoulez-vous configurer le Wi-Fi maintenant ?" 0 0; then
+				connect_wifi_interactive
+				timedatectl set-ntp true 2>/dev/null || true
+			else
+				if dialog --backtitle "${apptitle:-archx}" --title "Quitter ?" \
+					--yesno "Sans connexion Internet, l'installation ne peut pas télécharger de paquets.\n\nQuitter vers le shell root ?" 0 0; then
+					clear
+					exit 1
+				fi
+			fi
+		else
+			echo "ATTENTION : Aucune connexion Internet détectée ! Connectez-vous avec iwctl puis relancez archx."
+			exit 1
+		fi
+	done
+}
+
+get_partition_name(){
+	local dev="${1}"
+	local pnum="${2}"
+	if [[ "${dev}" =~ [0-9]$ ]]; then
+		echo "${dev}p${pnum}"
+	else
+		echo "${dev}${pnum}"
+	fi
+}
+
+get_parent_disk(){
+	local part="${1}"
+	local pkname
+	pkname=$(lsblk -no pkname "${part}" 2>/dev/null | head -n 1)
+	if [ -n "${pkname}" ]; then
+		echo "/dev/${pkname}"
+	else
+		echo "${part}" | sed -E 's/p?[0-9]+$//'
+	fi
+}
+
+get_live_usb_disk(){
+	local live_src=""
+	for mnt in /run/archiso/bootmnt /run/archiso/airootfs /run/archiso/copytoram; do
+		live_src=$(findmnt -n -o SOURCE "${mnt}" 2>/dev/null | head -n 1)
+		if [ -n "${live_src}" ] && [[ "${live_src}" == /dev/* ]] && [[ "${live_src}" != /dev/loop* ]]; then
+			get_parent_disk "${live_src}"
+			return 0
+		fi
+	done
+	echo ""
+}
+
+selectdisk_efi(){
+	local title="${1:-Sélectionner un disque}"
+	local live_disk
+	live_disk=$(get_live_usb_disk)
+	local items
+	items=$(lsblk -d -p -n -l -o NAME,SIZE,TRAN,MODEL -e 7,11 2>/dev/null)
+	local options=()
+	local IFS_ORIG="${IFS}"
+	IFS=$'\n'
+	for line in ${items}; do
+		local d_name d_rest
+		d_name=$(echo "${line}" | awk '{print $1}')
+		if [ -n "${live_disk}" ] && [ "${d_name}" = "${live_disk}" ]; then
+			continue
+		fi
+		d_rest=$(echo "${line}" | awk '{$1=""; sub(/^ +/, ""); print}')
+		options+=("${d_name}" "${d_rest}")
+	done
+	IFS="${IFS_ORIG}"
+
+	if [ "${#options[@]}" -eq 0 ]; then
+		dialog --backtitle "${apptitle}" --title "${title}" \
+			--msgbox "Aucun disque cible disponible (la clé USB Live est automatiquement exclue)." 0 0
+		return 1
+	fi
+
+	local result
+	result=$(dialog --backtitle "${apptitle}" --title "${title}" \
+		--menu "Choisissez le disque cible (clé USB Live exclue par sécurité) :" 0 0 0 \
+		"${options[@]}" 3>&1 1>&2 2>&3)
+	if [ "$?" != "0" ] || [ -z "${result}" ]; then
+		return 1
+	fi
+	echo "${result}"
+	return 0
+}
+
+optimize_pacman(){
+	local conf="${1:-/etc/pacman.conf}"
+	if [ -f "${conf}" ]; then
+		sed -i 's/^#Color/Color/' "${conf}"
+		grep -q "^Color" "${conf}" || sed -i '/^#Misc options/a Color' "${conf}"
+		grep -q "ILoveCandy" "${conf}" || sed -i '/^Color/a ILoveCandy' "${conf}"
+		sed -i 's/^#VerbosePkgLists/VerbosePkgLists/' "${conf}"
+		if grep -q "ParallelDownloads" "${conf}"; then
+			sed -i 's/.*ParallelDownloads.*/ParallelDownloads = 10/' "${conf}"
+		else
+			sed -i '/^Color/a ParallelDownloads = 10' "${conf}"
+		fi
+		if grep -q "^#\[multilib\]" "${conf}"; then
+			sed -i '/^#\[multilib\]/{s/^#//;n;s/^#//}' "${conf}"
+		elif ! grep -q "^\[multilib\]" "${conf}"; then
+			cat << 'EOF' >> "${conf}"
+
+[multilib]
+Include = /etc/pacman.d/mirrorlist
+EOF
+		fi
+	fi
+}
+
+optimize_makepkg(){
+	local target_root="${1:-}"
+	local mkconf="${target_root}/etc/makepkg.conf"
+	if [ -f "${mkconf}" ]; then
+		if grep -q '^#*MAKEFLAGS=' "${mkconf}"; then
+			sed -i 's|^#*MAKEFLAGS=.*|MAKEFLAGS="-j$(nproc)"|' "${mkconf}"
+		else
+			echo 'MAKEFLAGS="-j$(nproc)"' >> "${mkconf}"
+		fi
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# CachyOS Repositories (CPU v3/v4 auto-detection, Live ISO safe + Installed OS)
+# ------------------------------------------------------------------------------
+detect_cachyos_arch(){
+	local arch="standard"
+	if /usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q "x86-64-v4 (supported"; then
+		arch="v4"
+	elif /usr/lib/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q "x86-64-v3 (supported"; then
+		arch="v3"
+	elif grep -q "avx512f" /proc/cpuinfo 2>/dev/null && grep -q "avx512bw" /proc/cpuinfo 2>/dev/null; then
+		arch="v4"
+	elif grep -q "avx2" /proc/cpuinfo 2>/dev/null && grep -q "bmi2" /proc/cpuinfo 2>/dev/null; then
+		arch="v3"
+	fi
+	echo "${arch}"
+}
+
+enable_cachyos_repos(){
+	local install_pkgs="${1:-0}" # 0 = Live ISO safe (DB only), 1 = install keyring+mirrorlist pkgs
+	cachy_arch=$(detect_cachyos_arch)
+	echo "=== Activation des dépôts CachyOS (architecture CPU : ${cachy_arch}) ==="
+
+	pacman-key --recv-keys F3B607488DB35A47 --keyserver keyserver.ubuntu.com 2>/dev/null || \
+	pacman-key --recv-keys F3B607488DB35A47 --keyserver hkps://keyserver.ubuntu.com 2>/dev/null || true
+	pacman-key --lsign-key F3B607488DB35A47 2>/dev/null || true
+
+	mkdir -p /etc/pacman.d
+	cat << 'EOF' > /etc/pacman.d/cachyos-mirrorlist
+Server = https://mirror.cachyos.org/repo/x86_64/$repo
+Server = https://fastmirror.cachyos.org/repo/x86_64/$repo
+Server = https://in-mirror.cachyos.org/repo/x86_64/$repo
+Server = https://cdn77.cachyos.org/repo/x86_64/$repo
+EOF
+
+	case "${cachy_arch}" in
+		"v4")
+			sed -i 's/^#*Architecture\s*=.*/Architecture = auto x86_64 x86_64_v3 x86_64_v4/' /etc/pacman.conf
+			cat << 'EOF' > /etc/pacman.d/cachyos-v4-mirrorlist
+Server = https://mirror.cachyos.org/repo/x86_64_v4/$repo
+Server = https://fastmirror.cachyos.org/repo/x86_64_v4/$repo
+Server = https://in-mirror.cachyos.org/repo/x86_64_v4/$repo
+Server = https://cdn77.cachyos.org/repo/x86_64_v4/$repo
+EOF
+			cat << 'EOF' > /tmp/cachyos-repos.conf
+[cachyos-v4]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-core-v4]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos-extra-v4]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v4-mirrorlist
+
+[cachyos]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+EOF
+		;;
+		"v3")
+			sed -i 's/^#*Architecture\s*=.*/Architecture = auto x86_64 x86_64_v3/' /etc/pacman.conf
+			cat << 'EOF' > /etc/pacman.d/cachyos-v3-mirrorlist
+Server = https://mirror.cachyos.org/repo/x86_64_v3/$repo
+Server = https://fastmirror.cachyos.org/repo/x86_64_v3/$repo
+Server = https://in-mirror.cachyos.org/repo/x86_64_v3/$repo
+Server = https://cdn77.cachyos.org/repo/x86_64_v3/$repo
+EOF
+			cat << 'EOF' > /tmp/cachyos-repos.conf
+[cachyos-v3]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+[cachyos-core-v3]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+[cachyos-extra-v3]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+[cachyos]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+EOF
+		;;
+		*)
+			sed -i 's/^#*Architecture\s*=.*/Architecture = auto x86_64/' /etc/pacman.conf
+			cat << 'EOF' > /tmp/cachyos-repos.conf
+[cachyos]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+[cachyos-core]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+[cachyos-extra]
+SigLevel = PackageRequired
+Include = /etc/pacman.d/cachyos-mirrorlist
+
+EOF
+		;;
+	esac
+
+	sed -i '/^\[cachyos/,/^\[core\]/{ /^\[core\]/!d }' /etc/pacman.conf 2>/dev/null || true
+	sed -i '/^\[core\]/e cat /tmp/cachyos-repos.conf' /etc/pacman.conf
+	rm -f /tmp/cachyos-repos.conf
+	pacman -Sy
+
+	if [ "${install_pkgs}" = "1" ]; then
+		local ml_pkgs="cachyos-mirrorlist"
+		[ "${cachy_arch}" = "v4" ] && ml_pkgs="cachyos-mirrorlist cachyos-v4-mirrorlist"
+		[ "${cachy_arch}" = "v3" ] && ml_pkgs="cachyos-mirrorlist cachyos-v3-mirrorlist"
+		pacman -S --needed --noconfirm cachyos-keyring ${ml_pkgs} 2>/dev/null || true
+		sed -i 's|/\$arch_v3/|/x86_64_v3/|g; s|/\$arch/|/x86_64_v3/|g' /etc/pacman.d/cachyos-v3-mirrorlist 2>/dev/null || true
+		sed -i 's|/\$arch_v4/|/x86_64_v4/|g; s|/\$arch/|/x86_64_v4/|g' /etc/pacman.d/cachyos-v4-mirrorlist 2>/dev/null || true
+	fi
+}
+
+propagate_cachyos_repos_to_mnt(){
+	optimize_pacman "/mnt/etc/pacman.conf"
+	mkdir -p /mnt/etc/pacman.d
+	cp -f /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist 2>/dev/null || true
+
+	if grep -q "\[cachyos" /etc/pacman.conf; then
+		cp -f /etc/pacman.d/cachyos* /mnt/etc/pacman.d/ 2>/dev/null || true
+		sed -i 's|/\$arch_v3/|/x86_64_v3/|g; s|/\$arch/|/x86_64_v3/|g' /mnt/etc/pacman.d/cachyos-v3-mirrorlist 2>/dev/null || true
+		sed -i 's|/\$arch_v4/|/x86_64_v4/|g; s|/\$arch/|/x86_64_v4/|g' /mnt/etc/pacman.d/cachyos-v4-mirrorlist 2>/dev/null || true
+
+		local host_arch_line
+		host_arch_line=$(grep "^Architecture" /etc/pacman.conf | head -n 1)
+		if [ -n "${host_arch_line}" ]; then
+			sed -i "s/^#*Architecture\s*=.*/${host_arch_line}/" /mnt/etc/pacman.conf
+		fi
+		sed -i '/^\[cachyos/,/^\[core\]/{ /^\[core\]/!d }' /mnt/etc/pacman.conf 2>/dev/null || true
+		sed -n '/^\[cachyos/,/^\[core\]/{ /^\[core\]/!p }' /etc/pacman.conf > /tmp/mnt-cachyos.conf
+		sed -i '/^\[core\]/e cat /tmp/mnt-cachyos.conf' /mnt/etc/pacman.conf
+		rm -f /tmp/mnt-cachyos.conf
+
+		arch-chroot /mnt pacman-key --recv-keys F3B607488DB35A47 --keyserver keyserver.ubuntu.com 2>/dev/null || true
+		arch-chroot /mnt pacman-key --lsign-key F3B607488DB35A47 2>/dev/null || true
+		arch-chroot /mnt pacman-key --populate archlinux cachyos 2>/dev/null || true
+		arch-chroot /mnt pacman -Sy
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# System Tweaks: ADIOS, Sysctl, ZRAM, Plymouth/mkinitcpio, Wi-Fi FR/iwd, UFW
+# ------------------------------------------------------------------------------
+apply_adios_ioscheduler(){
+	local target_root="${1:-}"
+	echo "Configuration des règles udev I/O Schedulers (adios SSD/NVMe, bfq HDD)..."
+	mkdir -p "${target_root}/etc/udev/rules.d"
+	cat << 'EOF' > "${target_root}/etc/udev/rules.d/60-ioschedulers.rules"
+# HDD
+ACTION=="add|change", KERNEL=="sd[a-z]*", ATTR{queue/rotational}=="1", \
+    ATTR{queue/scheduler}="bfq"
+
+# SSD
+ACTION=="add|change", KERNEL=="sd[a-z]*|mmcblk[0-9]*", ATTR{queue/rotational}=="0", \
+    ATTR{queue/scheduler}="adios"
+
+# NVMe SSD
+ACTION=="add|change", KERNEL=="nvme[0-9]*", ATTR{queue/rotational}=="0", \
+    ATTR{queue/scheduler}="adios"
+EOF
+	if [ -z "${target_root}" ]; then
+		udevadm control --reload 2>/dev/null || true
+		udevadm trigger 2>/dev/null || true
+	fi
+}
+
+apply_sysctl_tweaks(){
+	local target_root="${1:-}"
+	echo "Configuration des optimisations Sysctl (split_lock, max_map_count & TCP BBR)..."
+	mkdir -p "${target_root}/etc/sysctl.d"
+	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-splitlock.conf"
+kernel.split_lock_mitigate=0
+vm.max_map_count = 2147483642
+EOF
+	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-network-bbr.conf"
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+	if [ -z "${target_root}" ]; then
+		sysctl -p /etc/sysctl.d/99-splitlock.conf 2>/dev/null || true
+		sysctl -p /etc/sysctl.d/99-network-bbr.conf 2>/dev/null || true
+	fi
+}
+
+configure_journald_limit(){
+	local target_root="${1:-}"
+	echo "Plafonnement du journal systemd-journald à 200M (/etc/systemd/journald.conf.d/00-archx-size.conf)..."
+	mkdir -p "${target_root}/etc/systemd/journald.conf.d"
+	cat << 'EOF' > "${target_root}/etc/systemd/journald.conf.d/00-archx-size.conf"
+[Journal]
+SystemMaxUse=200M
+RuntimeMaxUse=100M
+EOF
+	if [ -z "${target_root}" ]; then
+		systemctl restart systemd-journald.service 2>/dev/null || true
+	fi
+}
+
+configure_earlyoom(){
+	local target_root="${1:-}"
+	echo "Installation et configuration d'earlyoom (protection anti-freeze RAM/ZRAM)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm earlyoom 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm earlyoom 2>/dev/null || true
+	fi
+	mkdir -p "${target_root}/etc/default"
+	cat << 'EOF' > "${target_root}/etc/default/earlyoom"
+EARLYOOM_ARGS="-r 60 -m 5 -s 10 --avoid '(^|/)(systemd|sshd|gdm|sddm|cosmic-comp|gnome-shell|kwin_wayland|cinnamon|libvirtd|qemu-system-)'"
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable earlyoom.service 2>/dev/null || true
+	else
+		systemctl enable --now earlyoom.service 2>/dev/null || true
+	fi
+}
+
+configure_gaming_extras(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	echo "Configuration Gaming avancée (/etc/gamemode.ini + Steam Download Booster steam_dev.cfg)..."
+
+	mkdir -p "${target_root}/etc"
+	cat << 'EOF' > "${target_root}/etc/gamemode.ini"
+[general]
+renice=10
+ioprio=0
+inhibit_screensaver=1
+softrealtime=auto
+EOF
+
+	# Steam Linux Download Booster (disables HTTP/2 bottleneck for multi-connection fiber speeds)
+	mkdir -p "${target_root}/etc/skel/.steam/steam"
+	cat << 'EOF' > "${target_root}/etc/skel/.steam/steam/steam_dev.cfg"
+@nClientDownloadEnableHTTP2PlatformLinux 0
+@fDownloadRateImprovementToAddAnotherConnection 1.0
+EOF
+
+	if [ -n "${target_user}" ] && [ -d "${target_root}/home/${target_user}" ]; then
+		mkdir -p "${target_root}/home/${target_user}/.steam/steam"
+		cp -f "${target_root}/etc/skel/.steam/steam/steam_dev.cfg" "${target_root}/home/${target_user}/.steam/steam/steam_dev.cfg"
+		if [ -n "${target_root}" ]; then
+			arch-chroot "${target_root}" chown -R "${target_user}:${target_user}" "/home/${target_user}/.steam" 2>/dev/null || true
+		else
+			chown -R "${target_user}:${target_user}" "/home/${target_user}/.steam" 2>/dev/null || true
+		fi
+	else
+		for u_home in "${target_root}"/home/*; do
+			if [ -d "${u_home}" ]; then
+				local u_name
+				u_name=$(basename "${u_home}")
+				mkdir -p "${u_home}/.steam/steam"
+				cp -f "${target_root}/etc/skel/.steam/steam/steam_dev.cfg" "${u_home}/.steam/steam/steam_dev.cfg"
+				if [ -n "${target_root}" ]; then
+					arch-chroot "${target_root}" chown -R "${u_name}:${u_name}" "/home/${u_name}/.steam" 2>/dev/null || true
+				else
+					chown -R "${u_name}:${u_name}" "${u_home}/.steam" 2>/dev/null || true
+				fi
+			fi
+		done
+	fi
+}
+
+configure_scx_loader(){
+	local target_root="${1:-}"
+	echo "Configuration de scx_loader (scx_bpfland en mode Auto, pilotable à chaud via scx-manager)..."
+	if [ -n "${target_root}" ]; then
+		for spkg in scx-scheds scx-tools scx-manager; do
+			arch-chroot "${target_root}" pacman -S --needed --noconfirm "${spkg}" 2>/dev/null || true
+		done
+	else
+		for spkg in scx-scheds scx-tools scx-manager; do
+			pacman -S --needed --noconfirm "${spkg}" 2>/dev/null || true
+		done
+	fi
+	mkdir -p "${target_root}/etc"
+	cat << 'EOF' > "${target_root}/etc/scx_loader.toml"
+default_sched = "scx_bpfland"
+default_mode = "Auto"
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl disable scx.service 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl enable scx_loader.service 2>/dev/null || true
+	else
+		systemctl disable --now scx.service 2>/dev/null || true
+		systemctl enable --now scx_loader.service 2>/dev/null || true
+	fi
+}
+
+install_archx_to_target(){
+	local target_root="${1:-/mnt}"
+	echo "Installation globale d'archx dans ${target_root}/usr/local/bin/archx..."
+	mkdir -p "${target_root}/usr/local/bin" "${target_root}/usr/local/lib/archx"
+	if [ -f "${scriptdir}/archx" ]; then
+		cp -f "${scriptdir}/archx" "${target_root}/usr/local/bin/archx"
+		chmod 755 "${target_root}/usr/local/bin/archx"
+	fi
+	if [ -n "${libdir}" ] && [ -d "${libdir}" ]; then
+		cp -rf "${libdir}/"* "${target_root}/usr/local/lib/archx/"
+		chmod 755 "${target_root}/usr/local/lib/archx/"*.sh 2>/dev/null || true
+	fi
+	if [ -n "${assetsdir}" ] && [ -d "${assetsdir}" ]; then
+		mkdir -p "${target_root}/usr/local/share/archx/assets"
+		cp -rf "${assetsdir}/"* "${target_root}/usr/local/share/archx/assets/"
+	fi
+}
+
+# Curated Kernel 7.3+ / CachyOS Perf & Lab Silent Boot parameters
+ARCHX_PERF_KPARAMS="quiet splash loglevel=0 rd.udev.log_level=0 systemd.show_status=false vt.global_cursor_default=0 nowatchdog nmi_watchdog=0 zswap.enabled=0 mitigations=off ibt=off split_lock_detect=off rcutree.enable_rcu_lazy=1 pcie_aspm=off nvme_core.default_ps_max_latency_us=0 nvidia.NVreg_DynamicPowerManagement=0x00 nvidia-drm.modeset=1 nvidia-drm.fbdev=1"
+
+configure_disable_ipv6_sysctl(){
+	local target_root="${1:-}"
+	echo "Désactivation propre d'IPv6 sur le réseau via sysctl (/etc/sysctl.d/99-disable-ipv6.conf, loopback ::1 préservé pour Podman/Cockpit/libvirt)..."
+	mkdir -p "${target_root}/etc/sysctl.d"
+	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-disable-ipv6.conf"
+# Disable IPv6 on all physical/virtual network interfaces while keeping ::1 loopback
+# so Podman (netavark), Cockpit, libvirt and Avahi never fail on AF_INET6 loopback sockets
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 0
+EOF
+	if [ -z "${target_root}" ]; then
+		sysctl -p /etc/sysctl.d/99-disable-ipv6.conf 2>/dev/null || true
+	fi
+}
+
+configure_zram(){
+	local target_root="${1:-}"
+	echo "Configuration ZRAM Swap en RAM (zram-generator, lz4, swappiness=180)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm zram-generator lz4 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm zram-generator lz4 2>/dev/null || true
+	fi
+	mkdir -p "${target_root}/etc/systemd" "${target_root}/etc/sysctl.d"
+	cat << 'EOF' > "${target_root}/etc/systemd/zram-generator.conf"
+[zram0]
+zram-size = ram
+compression-algorithm = lz4
+swap-priority = 100
+fs-type = swap
+EOF
+	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-zram.conf"
+vm.swappiness = 180
+vm.watermark_boost_factor = 0
+vm.watermark_scale_factor = 125
+vm.page-cluster = 0
+EOF
+	if [ -z "${target_root}" ]; then
+		systemctl daemon-reload 2>/dev/null || true
+		systemctl start systemd-zram-setup@zram0.service 2>/dev/null || true
+		sysctl -p /etc/sysctl.d/99-zram.conf 2>/dev/null || true
+	fi
+}
+
+append_kernel_cmdline(){
+	local params="${1}"
+	local target_root="${2:-}"
+	[ -z "${params}" ] && return 0
+
+	# 1. GRUB
+	if [ -f "${target_root}/etc/default/grub" ]; then
+		local modified="0"
+		for kp in ${params}; do
+			if ! grep "^GRUB_CMDLINE_LINUX_DEFAULT=" "${target_root}/etc/default/grub" | grep -q "${kp}"; then
+				sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=\"\(.*\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\1 ${kp}\"/" "${target_root}/etc/default/grub"
+				sed -i 's/  */ /g' "${target_root}/etc/default/grub"
+				modified="1"
+			fi
+		done
+		if [ "${modified}" = "1" ] && [ -f "${target_root}/boot/grub/grub.cfg" ]; then
+			if [ -n "${target_root}" ]; then
+				arch-chroot "${target_root}" grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
+			else
+				grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
+			fi
+		fi
+	fi
+
+	# 2. systemd-boot
+	if [ -d "${target_root}/boot/loader/entries" ]; then
+		for entry in "${target_root}"/boot/loader/entries/*.conf; do
+			if [ -f "${entry}" ]; then
+				for kp in ${params}; do
+					if ! grep "^options" "${entry}" | grep -q "${kp}"; then
+						sed -i "/^options/ s/$/ ${kp}/" "${entry}"
+					fi
+				done
+			fi
+		done
+	fi
+
+	# 3. rEFInd
+	if [ -f "${target_root}/boot/refind_linux.conf" ]; then
+		for kp in ${params}; do
+			if ! grep -q "${kp}" "${target_root}/boot/refind_linux.conf"; then
+				sed -i "s|\"$| ${kp}\"|" "${target_root}/boot/refind_linux.conf"
+			fi
+		done
+	fi
+
+	# 4. Limine
+	if [ -f "${target_root}/boot/limine.conf" ]; then
+		for kp in ${params}; do
+			if ! grep "^    cmdline:" "${target_root}/boot/limine.conf" | grep -q "${kp}"; then
+				sed -i "/^    cmdline:/ s/$/ ${kp}/" "${target_root}/boot/limine.conf"
+			fi
+		done
+	fi
+}
+
+optimize_mkinitcpio_plymouth(){
+	local target_root="${1:-}"
+	local force_nvidia="${2:-0}"
+	local mkconf="${target_root}/etc/mkinitcpio.conf"
+
+	echo "Installation de Plymouth (spinner) et LZ4 + optimisation de ${mkconf}..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm plymouth lz4 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm plymouth lz4 2>/dev/null || true
+	fi
+
+	mkdir -p "${target_root}/etc/plymouth"
+	cat << 'EOF' > "${target_root}/etc/plymouth/plymouthd.conf"
+[Daemon]
+Theme=spinner
+ShowDelay=0
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" plymouth-set-default-theme spinner 2>/dev/null || true
+	else
+		plymouth-set-default-theme spinner 2>/dev/null || true
+	fi
+
+	if [ -f "${mkconf}" ]; then
+		local modules_list="nvme"
+		local has_nvidia="${force_nvidia}"
+		if [ "${has_nvidia}" != "1" ]; then
+			if find "${target_root}/usr/lib/modules" -name "nvidia.ko*" 2>/dev/null | grep -q "nvidia"; then
+				has_nvidia="1"
+			fi
+		fi
+		[ "${has_nvidia}" = "1" ] && modules_list="nvme nvidia nvidia_modeset nvidia_uvm nvidia_drm"
+
+		local hooks_list="systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems"
+		if grep -q "encrypt" "${mkconf}" || [ "${luksroot:-0}" = "1" ] || [ "${luksdrive:-0}" = "1" ]; then
+			hooks_list="systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block sd-encrypt filesystems"
+		fi
+
+		if grep -q "^MODULES=" "${mkconf}"; then
+			sed -i "s|^MODULES=.*|MODULES=(${modules_list})|" "${mkconf}"
+		else
+			echo "MODULES=(${modules_list})" >> "${mkconf}"
+		fi
+		if grep -q "^HOOKS=" "${mkconf}"; then
+			sed -i "s|^HOOKS=.*|HOOKS=(${hooks_list})|" "${mkconf}"
+		else
+			echo "HOOKS=(${hooks_list})" >> "${mkconf}"
+		fi
+		if grep -q "^COMPRESSION=" "${mkconf}"; then
+			sed -i 's|^COMPRESSION=.*|COMPRESSION="lz4"|' "${mkconf}"
+		else
+			echo 'COMPRESSION="lz4"' >> "${mkconf}"
+		fi
+		if grep -q "^COMPRESSION_OPTIONS=" "${mkconf}"; then
+			sed -i 's|^COMPRESSION_OPTIONS=.*|COMPRESSION_OPTIONS=(-1)|' "${mkconf}"
+		else
+			echo 'COMPRESSION_OPTIONS=(-1)' >> "${mkconf}"
+		fi
+		if grep -q "^MODULES_DECOMPRESS=" "${mkconf}"; then
+			sed -i 's|^MODULES_DECOMPRESS=.*|MODULES_DECOMPRESS="yes"|' "${mkconf}"
+		else
+			echo 'MODULES_DECOMPRESS="yes"' >> "${mkconf}"
+		fi
+
+		append_kernel_cmdline "quiet splash" "${target_root}"
+
+		echo "Régénération des initramfs (mkinitcpio -P)..."
+		if [ -n "${target_root}" ]; then
+			arch-chroot "${target_root}" mkinitcpio -P
+		else
+			mkinitcpio -P
+		fi
+	fi
+}
+
+configure_wifi_fr_iwd(){
+	local target_root="${1:-}"
+	echo "Configuration Wi-Fi France (WIRELESS_REGDOM=FR) & backend iwd pour NetworkManager..."
+	mkdir -p "${target_root}/etc/conf.d" "${target_root}/etc/NetworkManager/conf.d"
+
+	if [ -f "${target_root}/etc/conf.d/wireless-regdom" ]; then
+		sed -i 's/^#WIRELESS_REGDOM="FR"/WIRELESS_REGDOM="FR"/' "${target_root}/etc/conf.d/wireless-regdom"
+		grep -q '^WIRELESS_REGDOM="FR"' "${target_root}/etc/conf.d/wireless-regdom" || echo 'WIRELESS_REGDOM="FR"' >> "${target_root}/etc/conf.d/wireless-regdom"
+	else
+		echo 'WIRELESS_REGDOM="FR"' > "${target_root}/etc/conf.d/wireless-regdom"
+	fi
+
+	cat << 'EOF' > "${target_root}/etc/NetworkManager/conf.d/wifi_backend.conf"
+[device]
+wifi.backend=iwd
+EOF
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable iwd.service 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl disable wpa_supplicant.service 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl mask wpa_supplicant.service 2>/dev/null || true
+	else
+		systemctl enable iwd.service 2>/dev/null || true
+		systemctl disable wpa_supplicant.service 2>/dev/null || true
+		systemctl mask wpa_supplicant.service 2>/dev/null || true
+	fi
+}
+
+configure_dnsmasq_cache(){
+	local target_root="${1:-}"
+	echo "Configuration du cache DNS local dnsmasq via NetworkManager (127.0.0.1, cache 10000, compatible libvirt virbr0)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm dnsmasq 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl disable dnsmasq.service systemd-resolved.service 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm dnsmasq 2>/dev/null || true
+		systemctl disable --now dnsmasq.service systemd-resolved.service 2>/dev/null || true
+	fi
+
+	mkdir -p "${target_root}/etc/NetworkManager/conf.d" "${target_root}/etc/NetworkManager/dnsmasq.d"
+	cat << 'EOF' > "${target_root}/etc/NetworkManager/conf.d/00-dnsmasq.conf"
+[main]
+dns=dnsmasq
+EOF
+
+	cat << 'EOF' > "${target_root}/etc/NetworkManager/dnsmasq.d/00-archx-cache.conf"
+# Cache DNS local haut débit (Steam, web, pacman) strictement sur loopback
+# Compatible avec libvirt (virbr0 sur 192.168.122.1:53) et Podman aardvark-dns
+bind-interfaces
+listen-address=127.0.0.1
+interface=lo
+except-interface=virbr0
+cache-size=10000
+neg-ttl=60
+min-cache-ttl=300
+all-servers
+server=1.1.1.1
+server=9.9.9.9
+EOF
+
+	# Ensure /etc/resolv.conf is not stuck pointing to systemd-resolved stub
+	if [ -L "${target_root}/etc/resolv.conf" ]; then
+		rm -f "${target_root}/etc/resolv.conf"
+	fi
+	if [ -z "${target_root}" ]; then
+		systemctl restart NetworkManager.service 2>/dev/null || true
+	fi
+}
+
+configure_firewall_ufw(){
+	local target_root="${1:-}"
+	echo "Installation et configuration du pare-feu UFW (deny incoming + LAN + Cockpit 9090 + libvirt virbr0)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm ufw 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl enable ufw.service 2>/dev/null || true
+		arch-chroot "${target_root}" ufw default deny incoming 2>/dev/null || true
+		arch-chroot "${target_root}" ufw default allow outgoing 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 5353/udp comment "mDNS/Avahi" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 1714:1764/tcp comment "KDEConnect/GSConnect" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 1714:1764/udp comment "KDEConnect/GSConnect" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 53317/tcp comment "LocalSend" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 53317/udp comment "LocalSend" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow 9090/tcp comment "Cockpit Web UI" 2>/dev/null || true
+		arch-chroot "${target_root}" ufw allow in on virbr0 2>/dev/null || true
+		arch-chroot "${target_root}" ufw route allow in on virbr0 2>/dev/null || true
+		arch-chroot "${target_root}" ufw route allow out on virbr0 2>/dev/null || true
+		if [ -f "${target_root}/etc/default/ufw" ]; then
+			sed -i 's/^DEFAULT_FORWARD_POLICY="DROP"/DEFAULT_FORWARD_POLICY="ACCEPT"/' "${target_root}/etc/default/ufw"
+		fi
+		if [ -f "${target_root}/etc/ufw/ufw.conf" ]; then
+			sed -i 's/^ENABLED=no/ENABLED=yes/' "${target_root}/etc/ufw/ufw.conf"
+		fi
+	else
+		pacman -S --needed --noconfirm ufw 2>/dev/null || true
+		systemctl enable ufw.service 2>/dev/null || true
+		ufw default deny incoming 2>/dev/null || true
+		ufw default allow outgoing 2>/dev/null || true
+		ufw allow 5353/udp comment "mDNS/Avahi" 2>/dev/null || true
+		ufw allow 1714:1764/tcp comment "KDEConnect/GSConnect" 2>/dev/null || true
+		ufw allow 1714:1764/udp comment "KDEConnect/GSConnect" 2>/dev/null || true
+		ufw allow 53317/tcp comment "LocalSend" 2>/dev/null || true
+		ufw allow 53317/udp comment "LocalSend" 2>/dev/null || true
+		ufw allow 9090/tcp comment "Cockpit Web UI" 2>/dev/null || true
+		ufw allow in on virbr0 2>/dev/null || true
+		ufw route allow in on virbr0 2>/dev/null || true
+		ufw route allow out on virbr0 2>/dev/null || true
+		if [ -f /etc/default/ufw ]; then
+			sed -i 's/^DEFAULT_FORWARD_POLICY="DROP"/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+		fi
+		ufw --force enable 2>/dev/null || true
+	fi
+}
+
+install_cachy_update_and_replacements(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	echo "Synchronisation des remplacements CachyOS (zlib-ng-compat) et installation de cachy-update..."
+
+	if [ -n "${target_root}" ]; then
+		if grep -q "\[cachyos" "${target_root}/etc/pacman.conf" 2>/dev/null; then
+			yes | arch-chroot "${target_root}" pacman -S --needed zlib-ng-compat lib32-zlib-ng-compat 2>/dev/null || true
+		fi
+		if ! arch-chroot "${target_root}" pacman -S --needed --noconfirm cachy-update 2>/dev/null; then
+			if [ -n "${target_user}" ]; then
+				arch-chroot "${target_root}" su - "${target_user}" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --mflags '--noconfirm' cachy-update" 2>/dev/null || true
+			fi
+		fi
+	else
+		if grep -q "\[cachyos" /etc/pacman.conf 2>/dev/null; then
+			yes | pacman -S --needed zlib-ng-compat lib32-zlib-ng-compat 2>/dev/null || true
+		fi
+		if ! pacman -S --needed --noconfirm cachy-update 2>/dev/null; then
+			if [ -n "${target_user}" ]; then
+				install_aur_pkgs_local "${target_user}" cachy-update 2>/dev/null || true
+			fi
+		fi
+	fi
+}
+
+configure_nvidia_unlimited_shader_cache(){
+	local target_root="${1:-}"
+	mkdir -p "${target_root}/etc"
+	touch "${target_root}/etc/environment"
+	sed -i '/^__GL_SHADER_DISK_CACHE/d' "${target_root}/etc/environment" 2>/dev/null || true
+	cat << 'EOF' >> "${target_root}/etc/environment"
+__GL_SHADER_DISK_CACHE=1
+__GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+__GL_SHADER_DISK_CACHE_SIZE=1000000000000
+EOF
+	for env_file in "${target_root}"/usr/lib/environment.d/*cachyos*.conf "${target_root}"/etc/environment.d/*.conf; do
+		if [ -f "${env_file}" ]; then
+			sed -i 's/^__GL_SHADER_DISK_CACHE_SIZE=.*/__GL_SHADER_DISK_CACHE_SIZE=1000000000000/' "${env_file}" 2>/dev/null || true
+		fi
+	done
+}
+
+configure_fastfetch_bashrc(){
+	local target_root="${1:-}"
+	local ff_snippet='
+# Autostart fastfetch on interactive shell launch
+if [[ $- == *i* ]] && command -v fastfetch >/dev/null 2>&1; then
+    fastfetch
+fi'
+	mkdir -p "${target_root}/etc/skel"
+	# Remove any system-wide fastfetch entry from /etc/bash.bashrc to prevent double execution
+	if [ -f "${target_root}/etc/bash.bashrc" ]; then
+		sed -i '/# Autostart fastfetch on interactive shell launch/,/^fi$/d' "${target_root}/etc/bash.bashrc" 2>/dev/null || true
+	fi
+	for rc in "${target_root}/etc/skel/.bashrc" "${target_root}/root/.bashrc"; do
+		touch "${rc}"
+		grep -q "Autostart fastfetch" "${rc}" || echo "${ff_snippet}" >> "${rc}"
+	done
+	for u_home in "${target_root}"/home/*; do
+		if [ -d "${u_home}" ]; then
+			local u_name
+			u_name=$(basename "${u_home}")
+			touch "${u_home}/.bashrc"
+			grep -q "Autostart fastfetch" "${u_home}/.bashrc" || echo "${ff_snippet}" >> "${u_home}/.bashrc"
+			if [ -n "${target_root}" ]; then
+				arch-chroot "${target_root}" chown "${u_name}:${u_name}" "/home/${u_name}/.bashrc" 2>/dev/null || true
+			else
+				chown "${u_name}:${u_name}" "${u_home}/.bashrc" 2>/dev/null || true
+			fi
+		fi
+	done
+}
+
+configure_tuxedo_tcc_defaults(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	echo "Configuration TUXEDO Control Center (batterie Reduced capacity ~90%, désactivation rétroéclairage tccd, autostart +3s)..."
+
+	# 1. Helper script + first-boot service to safely patch /etc/tcc/settings after tccd generates hardware defaults
+	mkdir -p "${target_root}/usr/local/bin" "${target_root}/etc/systemd/system"
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-tcc-configure"
+#!/bin/bash
+for _ in $(seq 1 15); do
+	[ -f /etc/tcc/settings ] && break
+	sleep 1
+done
+sleep 1
+systemctl stop tccd.service 2>/dev/null || true
+mkdir -p /etc/tcc
+if [ -f /etc/tcc/settings ]; then
+	cp -f /etc/tcc/settings /etc/tcc/settings.bak
+	if command -v python3 >/dev/null 2>&1; then
+		python3 - << 'PYEOF'
+import json
+p = "/etc/tcc/settings"
+try:
+    with open(p, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    data = {}
+data["keyboardBacklightControlEnabled"] = False
+data["chargingProfile"] = "balanced"
+with open(p, "w", encoding="utf-8") as f:
+    json.dump(data, f, separators=(",", ":"))
+PYEOF
+	else
+		sed -i 's/"keyboardBacklightControlEnabled":[[:space:]]*true/"keyboardBacklightControlEnabled": false/g' /etc/tcc/settings
+		sed -i 's/"chargingProfile":[[:space:]]*"[^"]*"/"chargingProfile": "balanced"/g' /etc/tcc/settings
+	fi
+fi
+systemctl start tccd.service 2>/dev/null || true
+touch /var/lib/archx-tcc-configured
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-tcc-configure"
+
+	cat << 'EOF' > "${target_root}/etc/systemd/system/archx-tcc-setup.service"
+[Unit]
+Description=Apply archx TUXEDO Control Center settings (Reduced capacity & OS keyboard backlight)
+After=tccd.service
+Wants=tccd.service
+ConditionPathExists=!/var/lib/archx-tcc-configured
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/archx-tcc-configure
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable archx-tcc-setup.service 2>/dev/null || true
+	else
+		systemctl enable archx-tcc-setup.service 2>/dev/null || true
+		[ -f /etc/tcc/settings ] && /usr/local/bin/archx-tcc-configure || true
+	fi
+
+	# 2. Delayed TUXEDO Control Center tray autostart (sleep 3s) to ensure reliable startup
+	local tcc_desktop_name="tuxedo-control-center-tray.desktop"
+	local tcc_src=""
+	for candidate in "${target_root}"/etc/xdg/autostart/*tuxedo*.desktop "${target_root}"/etc/xdg/autostart/*tcc*.desktop; do
+		if [ -f "${candidate}" ]; then
+			tcc_src="${candidate}"
+			tcc_desktop_name=$(basename "${candidate}")
+			break
+		fi
+	done
+
+	local tcc_bin="/usr/bin/tuxedo-control-center"
+	if [ ! -x "${target_root}${tcc_bin}" ] && [ -x "${target_root}/opt/tuxedo-control-center/tuxedo-control-center" ]; then
+		tcc_bin="/opt/tuxedo-control-center/tuxedo-control-center"
+	fi
+
+	local dirs=("${target_root}/etc/skel/.config/autostart")
+	[ -n "${target_user}" ] && dirs+=("${target_root}/home/${target_user}/.config/autostart")
+
+	for adir in "${dirs[@]}"; do
+		mkdir -p "${adir}"
+		if [ -n "${tcc_src}" ]; then
+			cp -f "${tcc_src}" "${adir}/${tcc_desktop_name}"
+			sed -i "s|^Exec=.*|Exec=sh -c \"sleep 3 \&\& ${tcc_bin} --tray\"|" "${adir}/${tcc_desktop_name}"
+		else
+			cat << EOF > "${adir}/${tcc_desktop_name}"
+[Desktop Entry]
+Name=TUXEDO Control Center
+Comment=Tray icon for TUXEDO Control Center
+Exec=sh -c "sleep 3 && ${tcc_bin} --tray"
+Terminal=false
+Type=Application
+Icon=tuxedo-control-center
+Categories=System;TrayIcon
+EOF
+		fi
+	done
+
+	if [ -n "${target_user}" ]; then
+		if [ -n "${target_root}" ]; then
+			arch-chroot "${target_root}" chown -R "${target_user}:${target_user}" "/home/${target_user}/.config/autostart" 2>/dev/null || true
+		else
+			chown -R "${target_user}:${target_user}" "/home/${target_user}/.config/autostart" 2>/dev/null || true
+		fi
+	fi
+}
+
+apply_keyboard_and_locale(){
+	local target_root="${1:-}"
+	local xkb="${2:-fr}"
+	local loc="${3:-fr_FR.UTF-8}"
+
+	mkdir -p "${target_root}/etc/X11/xorg.conf.d" "${target_root}/etc/xdg" "${target_root}/etc/skel/.config" \
+		"${target_root}/etc/dconf/profile" "${target_root}/etc/dconf/db/local.d"
+
+	if [ -f "${target_root}/etc/locale.gen" ]; then
+		sed -i "s/^#\(${loc} UTF-8\)/\1/" "${target_root}/etc/locale.gen"
+		sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' "${target_root}/etc/locale.gen"
+		if [ -n "${target_root}" ]; then
+			arch-chroot "${target_root}" locale-gen 2>/dev/null || true
+		else
+			locale-gen 2>/dev/null || true
+		fi
+	fi
+
+	cat << EOF > "${target_root}/etc/locale.conf"
+LANG=${loc}
+LC_ALL=
+LANGUAGE=${loc%%.*}:${loc%%_*}
+EOF
+	cat << EOF > "${target_root}/etc/vconsole.conf"
+KEYMAP=${xkb}
+FONT=lat1-16
+EOF
+	cat << EOF > "${target_root}/etc/X11/xorg.conf.d/00-keyboard.conf"
+Section "InputClass"
+        Identifier "system-keyboard"
+        MatchIsKeyboard "on"
+        Option "XkbLayout" "${xkb}"
+EndSection
+EOF
+	cat << EOF > "${target_root}/etc/xdg/kxkbrc"
+[Layout]
+DisplayNames=
+LayoutList=${xkb}
+LayoutLoopCount=-1
+Model=pc105
+Options=
+ResetOldOptions=false
+ShowFlag=false
+ShowLabel=true
+ShowLayoutIndicator=true
+ShowSingle=false
+SwitchMode=Global
+Use=true
+VariantList=
+EOF
+	cat << EOF > "${target_root}/etc/xdg/plasma-localerc"
+[Formats]
+LANG=${loc}
+
+[Translations]
+LANGUAGE=${loc%%.*}:${loc%%_*}
+EOF
+	cp -f "${target_root}/etc/xdg/kxkbrc" "${target_root}/etc/skel/.config/kxkbrc"
+	cp -f "${target_root}/etc/xdg/plasma-localerc" "${target_root}/etc/skel/.config/plasma-localerc"
+
+	cat << 'EOF' > "${target_root}/etc/dconf/profile/user"
+user-db:user
+system-db:local
+EOF
+	cat << EOF > "${target_root}/etc/dconf/db/local.d/00-keyboard"
+[org/gnome/desktop/input-sources]
+sources=[('xkb', '${xkb}')]
+mru-sources=[('xkb', '${xkb}')]
+EOF
+	if [ -f "${target_root}/usr/share/sddm/scripts/Xsetup" ]; then
+		grep -q "setxkbmap" "${target_root}/usr/share/sddm/scripts/Xsetup" || echo "setxkbmap ${xkb} 2>/dev/null || true" >> "${target_root}/usr/share/sddm/scripts/Xsetup"
+	fi
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" dconf update 2>/dev/null || true
+	else
+		dconf update 2>/dev/null || true
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# Virtualization (QEMU/KVM + Virt-Manager + swtpm) & Podman ONLY + NVIDIA CDI
+# ------------------------------------------------------------------------------
+install_kvm_libvirt_suite(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	local with_gnome_boxes="${3:-0}"
+
+	echo "Installation de la suite Virtualisation QEMU/KVM + libvirt + virt-manager + bridge/NAT virbr0 + swtpm..."
+	local kvm_core="qemu-full libvirt virt-manager virt-viewer edk2-ovmf dnsmasq vde2 openbsd-netcat dmidecode swtpm iptables nftables"
+	local kvm_extras="libguestfs libvirt-dbus"
+	[ "${with_gnome_boxes}" = "1" ] && kvm_extras="${kvm_extras} gnome-boxes"
+
+	if [ -n "${target_root}" ]; then
+		if ! arch-chroot "${target_root}" pacman -S --needed --noconfirm ${kvm_core} 2>/dev/null; then
+			for kp in ${kvm_core}; do
+				arch-chroot "${target_root}" pacman -S --needed --noconfirm "${kp}" 2>/dev/null || true
+			done
+		fi
+		for ke in ${kvm_extras}; do
+			arch-chroot "${target_root}" pacman -S --needed --noconfirm "${ke}" 2>/dev/null || true
+		done
+	else
+		if ! pacman -S --needed --noconfirm ${kvm_core} 2>/dev/null; then
+			for kp in ${kvm_core}; do
+				pacman -S --needed --noconfirm "${kp}" 2>/dev/null || true
+			done
+		fi
+		for ke in ${kvm_extras}; do
+			pacman -S --needed --noconfirm "${ke}" 2>/dev/null || true
+		done
+	fi
+
+	# 1. Configure libvirtd group socket & iptables (nft backend) firewall (compatible with UFW)
+	if [ -f "${target_root}/etc/libvirt/libvirtd.conf" ]; then
+		sed -i 's/^#unix_sock_group = "libvirt"/unix_sock_group = "libvirt"/' "${target_root}/etc/libvirt/libvirtd.conf"
+		sed -i 's/^#unix_sock_rw_perms = "0770"/unix_sock_rw_perms = "0770"/' "${target_root}/etc/libvirt/libvirtd.conf"
+	fi
+	mkdir -p "${target_root}/etc/libvirt" "${target_root}/etc/qemu" "${target_root}/etc/sysctl.d"
+	if [ -f "${target_root}/etc/libvirt/network.conf" ]; then
+		sed -i 's/^#*firewall_backend\s*=.*/firewall_backend = "iptables"/' "${target_root}/etc/libvirt/network.conf"
+		grep -q '^firewall_backend' "${target_root}/etc/libvirt/network.conf" || echo 'firewall_backend = "iptables"' >> "${target_root}/etc/libvirt/network.conf"
+	else
+		echo 'firewall_backend = "iptables"' > "${target_root}/etc/libvirt/network.conf"
+	fi
+
+	# 2. QEMU bridge helper permissions (required for virt-manager, cockpit-machines & gnome-boxes)
+	cat << 'EOF' > "${target_root}/etc/qemu/bridge.conf"
+allow virbr0
+allow br0
+EOF
+	chmod 640 "${target_root}/etc/qemu/bridge.conf"
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" chown root:kvm /etc/qemu/bridge.conf 2>/dev/null || true
+	else
+		chown root:kvm /etc/qemu/bridge.conf 2>/dev/null || true
+	fi
+
+	# 3. Enable IPv4 forwarding for VM NAT/bridges
+	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-libvirt-bridge.conf"
+net.ipv4.ip_forward = 1
+EOF
+
+	# 4. Guarantee default NAT bridge network (virbr0) XML exists and is autostarted
+	mkdir -p "${target_root}/etc/libvirt/qemu/networks/autostart"
+	if [ ! -f "${target_root}/etc/libvirt/qemu/networks/default.xml" ]; then
+		cat << 'EOF' > "${target_root}/etc/libvirt/qemu/networks/default.xml"
+<network>
+  <name>default</name>
+  <forward mode='nat'/>
+  <bridge name='virbr0' stp='on' delay='0'/>
+  <ip address='192.168.122.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='192.168.122.2' end='192.168.122.254'/>
+    </dhcp>
+  </ip>
+</network>
+EOF
+	fi
+	ln -sf ../default.xml "${target_root}/etc/libvirt/qemu/networks/autostart/default.xml"
+
+	# 5. First-boot oneshot service to ensure virbr0 default bridge is defined & active on boot
+	mkdir -p "${target_root}/etc/systemd/system"
+	cat << 'EOF' > "${target_root}/etc/systemd/system/archx-libvirt-net.service"
+[Unit]
+Description=Ensure libvirt default NAT bridge (virbr0) is active
+After=libvirtd.service network.target
+Wants=libvirtd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'virsh net-info default >/dev/null 2>&1 || virsh net-define /etc/libvirt/qemu/networks/default.xml; virsh net-autostart default || true; virsh net-start default || true'
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable libvirtd.service libvirtd.socket libvirtd-ro.socket libvirtd-admin.socket archx-libvirt-net.service 2>/dev/null || true
+		if [ -n "${target_user}" ]; then
+			arch-chroot "${target_root}" usermod -aG libvirt,kvm "${target_user}" 2>/dev/null || true
+		fi
+	else
+		sysctl -p /etc/sysctl.d/99-libvirt-bridge.conf 2>/dev/null || true
+		systemctl enable --now libvirtd.service 2>/dev/null || true
+		systemctl enable archx-libvirt-net.service 2>/dev/null || true
+		virsh net-info default >/dev/null 2>&1 || virsh net-define /etc/libvirt/qemu/networks/default.xml 2>/dev/null || true
+		virsh net-autostart default 2>/dev/null || true
+		virsh net-start default 2>/dev/null || true
+		if [ -n "${target_user}" ]; then
+			usermod -aG libvirt,kvm "${target_user}" 2>/dev/null || true
+		fi
+	fi
+}
+
+install_cockpit_suite(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	echo "Installation de Cockpit (cockpit-machines, cockpit-packagekit, cockpit-pacman, cockpit-podman, cockpit-storaged)..."
+
+	local cockpit_pkgs="cockpit cockpit-machines cockpit-packagekit cockpit-pacman cockpit-podman cockpit-storaged packagekit"
+	for cpkg in ${cockpit_pkgs}; do
+		if [ -n "${target_root}" ]; then
+			if ! arch-chroot "${target_root}" pacman -S --needed --noconfirm "${cpkg}" 2>/dev/null; then
+				if [ -n "${target_user}" ]; then
+					arch-chroot "${target_root}" su - "${target_user}" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --mflags '--noconfirm' ${cpkg}" 2>/dev/null || true
+				fi
+			fi
+		else
+			if ! pacman -S --needed --noconfirm "${cpkg}" 2>/dev/null; then
+				if [ -n "${target_user}" ]; then
+					install_aur_pkgs_local "${target_user}" "${cpkg}" 2>/dev/null || true
+				fi
+			fi
+		fi
+	done
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable cockpit.socket 2>/dev/null || true
+		if [ -n "${target_user}" ]; then
+			arch-chroot "${target_root}" usermod -aG wheel,libvirt,kvm "${target_user}" 2>/dev/null || true
+		fi
+	else
+		systemctl enable --now cockpit.socket 2>/dev/null || true
+		if [ -n "${target_user}" ]; then
+			usermod -aG wheel,libvirt,kvm "${target_user}" 2>/dev/null || true
+		fi
+	fi
+}
+
+install_vmware_workstation_suite(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	echo "Installation de VMware Workstation (vmware-keymaps + vmware-workstation + services réseau & USB)..."
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm fuse2 pcsclite gtkmm3 2>/dev/null || true
+		for vpkg in vmware-keymaps vmware-workstation; do
+			if ! arch-chroot "${target_root}" pacman -S --needed --noconfirm "${vpkg}" 2>/dev/null; then
+				if [ -n "${target_user}" ]; then
+					arch-chroot "${target_root}" su - "${target_user}" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --mflags '--noconfirm' ${vpkg}" 2>/dev/null || true
+				fi
+			fi
+		done
+		arch-chroot "${target_root}" systemctl enable vmware-networks-configuration.service 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl enable vmware-networks.service 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl enable vmware-usbarbitrator.service 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm fuse2 pcsclite gtkmm3 2>/dev/null || true
+		for vpkg in vmware-keymaps vmware-workstation; do
+			if ! pacman -S --needed --noconfirm "${vpkg}" 2>/dev/null; then
+				if [ -n "${target_user}" ]; then
+					install_aur_pkgs_local "${target_user}" "${vpkg}" 2>/dev/null || true
+				fi
+			fi
+		done
+		systemctl enable --now vmware-networks-configuration.service 2>/dev/null || true
+		systemctl enable --now vmware-networks.service 2>/dev/null || true
+		systemctl enable --now vmware-usbarbitrator.service 2>/dev/null || true
+	fi
+}
+
+install_podman_nvidia_suite(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+
+	echo "Installation de Podman (uniquement, sans Docker) + toolbox + distrobox + nvidia-container-toolkit (CDI GPU RTX / CUDA)..."
+	local podman_pkgs="podman podman-compose buildah skopeo toolbox distrobox slirp4netns fuse-overlayfs netavark aardvark-dns nvidia-container-toolkit"
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm ${podman_pkgs} 2>/dev/null || \
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm podman podman-compose toolbox distrobox slirp4netns fuse-overlayfs nvidia-container-toolkit 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm ${podman_pkgs} 2>/dev/null || \
+		pacman -S --needed --noconfirm podman podman-compose toolbox distrobox slirp4netns fuse-overlayfs nvidia-container-toolkit 2>/dev/null || true
+	fi
+
+	if [ -n "${target_user}" ]; then
+		touch "${target_root}/etc/subuid" "${target_root}/etc/subgid"
+		grep -q "^${target_user}:" "${target_root}/etc/subuid" || echo "${target_user}:100000:65536" >> "${target_root}/etc/subuid"
+		grep -q "^${target_user}:" "${target_root}/etc/subgid" || echo "${target_user}:100000:65536" >> "${target_root}/etc/subgid"
+	fi
+
+	mkdir -p "${target_root}/etc/cdi" "${target_root}/etc/pacman.d/hooks" "${target_root}/etc/systemd/system"
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml 2>/dev/null || true
+	else
+		nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml 2>/dev/null || true
+	fi
+
+	cat << 'EOF' > "${target_root}/etc/pacman.d/hooks/nvidia-cdi.hook"
+[Trigger]
+Operation=Install
+Operation=Upgrade
+Type=Package
+Target=nvidia-utils
+Target=nvidia-open
+Target=nvidia-open-dkms
+Target=linux-cachyos-nvidia-open
+Target=nvidia-container-toolkit
+
+[Action]
+Description=Regenerating NVIDIA Container Toolkit CDI spec for Podman...
+When=PostTransaction
+Exec=/usr/bin/nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+EOF
+
+	cat << 'EOF' > "${target_root}/etc/systemd/system/nvidia-cdi-generate.service"
+[Unit]
+Description=Generate NVIDIA CDI specification for Podman on first boot
+ConditionPathExists=!/var/lib/nvidia-cdi-generated
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+ExecStartPost=/usr/bin/touch /var/lib/nvidia-cdi-generated
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable nvidia-cdi-generate.service 2>/dev/null || true
+	else
+		systemctl enable nvidia-cdi-generate.service 2>/dev/null || true
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# AUR Helper (yay) & Regular User Helpers (Host / Chroot)
+# ------------------------------------------------------------------------------
+check_regular_user(){
+	target_user=$(awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	if [ -z "${target_user}" ]; then
+		dialog --backtitle "${apptitle}" --title "Info" --msgbox "${txtuserrequired}" 0 0
+		return 1
+	fi
+	return 0
+}
+
+install_yay_local(){
+	local user="${1}"
+	if command -v yay >/dev/null 2>&1; then
+		echo "yay est déjà installé."
+		return 0
+	fi
+	if pacman -S --needed --noconfirm yay 2>/dev/null; then
+		return 0
+	fi
+
+	echo "Compilation de yay-bin pour ${user}..."
+	pacman -S --needed --noconfirm git base-devel
+	local sudoers_temp="/etc/sudoers.d/99-archx-temp"
+	local had_temp="0"
+	if [ ! -f "/etc/sudoers.d/${user}" ]; then
+		echo "${user} ALL=(ALL:ALL) NOPASSWD: ALL" > "${sudoers_temp}"
+		chmod 440 "${sudoers_temp}"
+		had_temp="1"
+	fi
+	su - "${user}" -c "
+		rm -rf /tmp/yay-bin
+		git clone https://aur.archlinux.org/yay-bin.git /tmp/yay-bin
+		cd /tmp/yay-bin
+		makepkg -si --noconfirm
+		rm -rf /tmp/yay-bin
+	"
+	local rc=$?
+	[ "${had_temp}" = "1" ] && rm -f "${sudoers_temp}"
+	return ${rc}
+}
+
+install_aur_pkgs_local(){
+	local user="${1}"
+	shift
+	local pkgs="$*"
+	install_yay_local "${user}" || return 1
+	local sudoers_temp="/etc/sudoers.d/99-archx-temp"
+	local had_temp="0"
+	if [ ! -f "/etc/sudoers.d/${user}" ]; then
+		echo "${user} ALL=(ALL:ALL) NOPASSWD: ALL" > "${sudoers_temp}"
+		chmod 440 "${sudoers_temp}"
+		had_temp="1"
+	fi
+	su - "${user}" -c "yay -S --needed --noconfirm --answerdiff None --answerclean None --mflags '--noconfirm' ${pkgs}"
+	local rc=$?
+	[ "${had_temp}" = "1" ] && rm -f "${sudoers_temp}"
+	return ${rc}
+}
+
+# ------------------------------------------------------------------------------
+# System Health & Stack Verification (archx --check / --diag)
+# ------------------------------------------------------------------------------
+run_archx_diagnostics(){
+	local c_ok='\033[1;32m[ OK ]\033[0m'
+	local c_warn='\033[1;33m[WARN]\033[0m'
+	local c_info='\033[1;36m[INFO]\033[0m'
+
+	echo "=============================================================================="
+	echo " archx --check — Diagnostic complet du système ($(hostname 2>/dev/null || echo localhost))"
+	echo "=============================================================================="
+
+	# 1. CachyOS Repos Priority & Key Packages Provenance
+	local line_cachy line_core
+	line_cachy=$(grep -n '^\[cachyos' /etc/pacman.conf 2>/dev/null | head -n 1 | cut -d: -f1)
+	line_core=$(grep -n '^\[core\]' /etc/pacman.conf 2>/dev/null | head -n 1 | cut -d: -f1)
+	if [ -n "${line_cachy}" ] && [ -n "${line_core}" ] && [ "${line_cachy}" -lt "${line_core}" ]; then
+		printf " %b Priorité dépôts CachyOS : en tête de /etc/pacman.conf (ligne %s < [core] %s)\n" "${c_ok}" "${line_cachy}" "${line_core}"
+	else
+		printf " %b Priorité dépôts CachyOS : non détecté avant [core] dans /etc/pacman.conf\n" "${c_warn}"
+	fi
+	for pkg_chk in linux-cachyos mutter nvidia-utils cachyos-packageinstaller cachy-update lsfg-vk paru yay; do
+		if pacman -Q "${pkg_chk}" &>/dev/null; then
+			local pver
+			pver=$(pacman -Q "${pkg_chk}" 2>/dev/null)
+			printf " %b Paquet : %s\n" "${c_info}" "${pver}"
+		fi
+	done
+
+	# 2. Kernel & Cmdline
+	printf " %b Noyau actif : %s\n" "${c_info}" "$(uname -r)"
+	local cmdline
+	cmdline=$(cat /proc/cmdline 2>/dev/null || true)
+	local missing_kp=""
+	for kp in zswap.enabled=0 mitigations=off ibt=off pcie_aspm=off nvidia-drm.modeset=1; do
+		[[ "${cmdline}" == *"${kp}"* ]] || missing_kp+="${kp} "
+	done
+	if [ -z "${missing_kp}" ]; then
+		printf " %b Paramètres noyau Perf/Lab clés tous actifs dans /proc/cmdline\n" "${c_ok}"
+	else
+		printf " %b Paramètres noyau absents de /proc/cmdline : %s\n" "${c_warn}" "${missing_kp}"
+	fi
+
+	# 3. ZRAM LZ4
+	if [ -b /dev/zram0 ]; then
+		local z_algo z_size
+		z_algo=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null | grep -o '\[[^]]*\]' | tr -d '[]')
+		z_size=$(zramctl --noheadings --output DISKSIZE /dev/zram0 2>/dev/null | tr -d ' ')
+		if [ "${z_algo}" = "lz4" ]; then
+			printf " %b ZRAM actif : /dev/zram0 (%s, algo=%s)\n" "${c_ok}" "${z_size:-?}" "${z_algo}"
+		else
+			printf " %b ZRAM actif mais algorithme=%s (attendu: lz4)\n" "${c_warn}" "${z_algo:-?}"
+		fi
+	else
+		printf " %b ZRAM (/dev/zram0) non actif\n" "${c_warn}"
+	fi
+
+	# 4. I/O Scheduler (adios on NVMe/SSD)
+	local sched_found=0
+	for blk in /sys/block/nvme* /sys/block/sd*; do
+		[ -f "${blk}/queue/scheduler" ] || continue
+		local bname rot cur_sched
+		bname=$(basename "${blk}")
+		rot=$(cat "${blk}/queue/rotational" 2>/dev/null || echo 1)
+		cur_sched=$(cat "${blk}/queue/scheduler" 2>/dev/null | grep -o '\[[^]]*\]' | tr -d '[]')
+		if [ "${rot}" = "0" ]; then
+			sched_found=1
+			if [ "${cur_sched}" = "adios" ]; then
+				printf " %b I/O Scheduler %s (NVMe/SSD) : %s\n" "${c_ok}" "${bname}" "${cur_sched}"
+			else
+				printf " %b I/O Scheduler %s (NVMe/SSD) : %s (attendu: adios)\n" "${c_warn}" "${bname}" "${cur_sched:-?}"
+			fi
+		fi
+	done
+	[ "${sched_found}" = "0" ] && printf " %b Aucun disque NVMe/SSD détecté pour vérification scheduler\n" "${c_info}"
+
+	# 5. Network: TCP BBR & IPv6 Sysctl
+	local tcp_cc ipv6_all ipv6_lo
+	tcp_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "?")
+	ipv6_all=$(sysctl -n net.ipv6.conf.all.disable_ipv6 2>/dev/null || echo "?")
+	ipv6_lo=$(sysctl -n net.ipv6.conf.lo.disable_ipv6 2>/dev/null || echo "?")
+	if [ "${tcp_cc}" = "bbr" ]; then
+		printf " %b Réseau TCP Congestion Control : %s\n" "${c_ok}" "${tcp_cc}"
+	else
+		printf " %b Réseau TCP Congestion Control : %s (attendu: bbr)\n" "${c_warn}" "${tcp_cc}"
+	fi
+	if [ "${ipv6_all}" = "1" ] && [ "${ipv6_lo}" = "0" ]; then
+		printf " %b IPv6 Sysctl : désactivé réseau (all=1), loopback ::1 préservé (lo=0)\n" "${c_ok}"
+	else
+		printf " %b IPv6 Sysctl : all=%s, lo=%s\n" "${c_info}" "${ipv6_all}" "${ipv6_lo}"
+	fi
+	if [ -f /etc/NetworkManager/conf.d/00-dnsmasq.conf ] && grep -q '127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
+		printf " %b Cache DNS local (dnsmasq/NM) : actif sur 127.0.0.1 (cache=10000, virbr0 isolé)\n" "${c_ok}"
+	else
+		printf " %b Cache DNS local (dnsmasq/NM) : non actif dans /etc/resolv.conf\n" "${c_warn}"
+	fi
+
+	# 6. sched-ext (scx_loader) & journald limit
+	if systemctl is-active --quiet scx_loader.service 2>/dev/null; then
+		local scx_ops
+		scx_ops=$(cat /sys/kernel/sched_ext/root/ops 2>/dev/null || echo "en attente")
+		printf " %b scx_loader.service actif (scheduler actif : %s)\n" "${c_ok}" "${scx_ops}"
+	else
+		printf " %b scx_loader.service inactif\n" "${c_warn}"
+	fi
+	if [ -f /etc/systemd/journald.conf.d/00-archx-size.conf ]; then
+		printf " %b Limite journald : configurée (200M max)\n" "${c_ok}"
+	else
+		printf " %b Limite journald : non configurée\n" "${c_info}"
+	fi
+	if systemctl is-active --quiet earlyoom.service 2>/dev/null; then
+		printf " %b Protection anti-freeze (earlyoom) : active\n" "${c_ok}"
+	else
+		printf " %b Protection anti-freeze (earlyoom) : inactive\n" "${c_info}"
+	fi
+	if [ -f /etc/gamemode.ini ]; then
+		printf " %b Gamemode (/etc/gamemode.ini) : configuré (renice=10, ioprio=0)\n" "${c_ok}"
+	fi
+	if [ -f /etc/skel/.steam/steam/steam_dev.cfg ]; then
+		printf " %b Steam Download Booster (steam_dev.cfg) : présent\n" "${c_ok}"
+	fi
+	if grep -q '^MAKEFLAGS="-j\$(nproc)"' /etc/makepkg.conf 2>/dev/null; then
+		printf " %b makepkg multi-cœurs : MAKEFLAGS=\"-j\$(nproc)\" actif\n" "${c_ok}"
+	fi
+
+	# 7. GPU NVIDIA + Podman CDI + Toolbox/Distrobox
+	if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi --query-gpu=name,driver_version --format=csv,noheader >/dev/null 2>&1; then
+		local nv_info
+		nv_info=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n 1)
+		printf " %b GPU NVIDIA : %s\n" "${c_ok}" "${nv_info}"
+	else
+		printf " %b nvidia-smi indisponible ou GPU NVIDIA non actif\n" "${c_warn}"
+	fi
+	if [ -f /etc/cdi/nvidia.yaml ]; then
+		printf " %b Podman NVIDIA CDI : /etc/cdi/nvidia.yaml présent\n" "${c_ok}"
+	else
+		printf " %b Podman NVIDIA CDI : /etc/cdi/nvidia.yaml absent\n" "${c_warn}"
+	fi
+	if command -v podman >/dev/null 2>&1 && command -v distrobox >/dev/null 2>&1 && command -v toolbox >/dev/null 2>&1; then
+		printf " %b Conteneurs : podman + toolbox + distrobox prêts\n" "${c_ok}"
+	else
+		printf " %b Conteneurs : podman/toolbox/distrobox incomplets\n" "${c_info}"
+	fi
+
+	# 8. Virtualization (virbr0, libvirtd, Cockpit, VMware)
+	if ip link show virbr0 &>/dev/null; then
+		printf " %b Libvirt Bridge NAT : virbr0 actif\n" "${c_ok}"
+	else
+		printf " %b Libvirt Bridge NAT : virbr0 inactif\n" "${c_warn}"
+	fi
+	if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
+		printf " %b Cockpit Web UI : actif (https://localhost:9090)\n" "${c_ok}"
+	else
+		printf " %b Cockpit Web UI : inactif\n" "${c_info}"
+	fi
+	if systemctl is-active --quiet vmware-networks.service 2>/dev/null; then
+		printf " %b VMware Workstation : vmware-networks actif\n" "${c_ok}"
+	fi
+
+	# 9. TUXEDO TCC & Firewall UFW
+	if systemctl is-active --quiet tccd.service 2>/dev/null; then
+		local tcc_prof tcc_kb
+		tcc_prof=$(grep -o '"chargingProfile":[[:space:]]*"[^"]*"' /etc/tcc/settings 2>/dev/null | head -n 1)
+		tcc_kb=$(grep -o '"keyboardBacklightControlEnabled":[[:space:]]*[a-z]*' /etc/tcc/settings 2>/dev/null | head -n 1)
+		printf " %b TUXEDO tccd actif (%s | %s)\n" "${c_ok}" "${tcc_prof:-?}" "${tcc_kb:-?}"
+	else
+		printf " %b TUXEDO tccd non actif (normal sur machine non-TUXEDO)\n" "${c_info}"
+	fi
+	if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+		printf " %b Pare-feu UFW : actif\n" "${c_ok}"
+	else
+		printf " %b Pare-feu UFW : inactif ou non installé\n" "${c_warn}"
+	fi
+
+	# 10. Flatpaks & rEFInd Hooks
+	if command -v flatpak >/dev/null 2>&1; then
+		local fp_count
+		fp_count=$(flatpak list --app --columns=application 2>/dev/null | wc -l)
+		printf " %b Flatpak : %s application(s) installée(s)\n" "${c_info}" "${fp_count}"
+	fi
+	if [ -f /etc/pacman.d/hooks/95-archx-refind-icons.hook ]; then
+		printf " %b Hooks Pacman rEFInd : icône os_arch.png & upgrade EFI actifs\n" "${c_ok}"
+	fi
+
+	echo "=============================================================================="
+}

@@ -1,0 +1,5 @@
+#
+dans le refind.conf 
+
+include refind-theme-oled-me/theme.conf
+

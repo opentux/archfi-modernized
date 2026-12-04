@@ -1,0 +1,301 @@
+#!/bin/bash
+# ==============================================================================
+# archx — Unified 100% UEFI Arch / CachyOS Installer & Post-Install Suite
+# License: GPLv3 (Originally inspired by MatMoul's archfi/archdi)
+# ==============================================================================
+
+apptitle="archx — Arch / CachyOS Unified 100% UEFI Suite (2026)"
+scriptdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Locate modular lib/ directory
+if [ -d "${scriptdir}/lib" ]; then
+	libdir="${scriptdir}/lib"
+elif [ -d "/root/lib" ]; then
+	libdir="/root/lib"
+elif [ -d "/usr/local/lib/archx" ]; then
+	libdir="/usr/local/lib/archx"
+else
+	echo "ERREUR CRITIQUE : Dossier 'lib/' introuvable."
+	exit 1
+fi
+
+# Locate assets/ directory (custom rEFInd OLED theme, refind.conf, etc.)
+assetsdir=""
+if [ -d "${scriptdir}/assets" ]; then
+	assetsdir="${scriptdir}/assets"
+elif [ -d "/root/assets" ]; then
+	assetsdir="/root/assets"
+elif [ -d "/usr/local/share/archx/assets" ]; then
+	assetsdir="/usr/local/share/archx/assets"
+fi
+
+# Verify root
+if [ "$(id -u)" != "0" ]; then
+	echo "Ce script doit être exécuté en root : sudo ${0} $*"
+	exit 1
+fi
+
+# Global shared state (100% UEFI / GPT)
+lang="fr"
+locale="fr_FR.UTF-8"
+fspkgs=""
+btrfs_root_subvols=0
+btrfs_has_snapshots=1
+btrfs_opts="rw,noatime,ssd,commit=120,space_cache=v2,compress=zstd:1"
+btrfs_opts_configured=0
+bootdev=""
+swapdev=""
+rootdev=""
+realrootdev=""
+homedev=""
+luksroot=0
+luksdrive=0
+luksrootuuid=""
+crypttab=""
+isnvme=0
+chosen_kernel=""
+cachy_arch="v3"
+ARCHX_PRESET_FILE=""
+EDITOR="${EDITOR:-nano}"
+
+# Load modules
+# shellcheck source=lib/i18n.sh
+source "${libdir}/i18n.sh"
+# shellcheck source=lib/common.sh
+source "${libdir}/common.sh"
+# shellcheck source=lib/disk.sh
+source "${libdir}/disk.sh"
+# shellcheck source=lib/bootloaders.sh
+source "${libdir}/bootloaders.sh"
+# shellcheck source=lib/base.sh
+source "${libdir}/base.sh"
+# shellcheck source=lib/postinstall.sh
+source "${libdir}/postinstall.sh"
+# shellcheck source=lib/stellaris.sh
+source "${libdir}/stellaris.sh"
+
+# Parse CLI flags
+mode="auto"
+forced_lang=""
+while [ "$#" -gt 0 ]; do
+	case "${1}" in
+		"-h" | "--help")
+			cat << 'EOF'
+archx — Unified 100% UEFI Arch / CachyOS Installer & Post-Install Suite
+
+Usage:
+  archx                       Auto-detect mode (Live ISO -> Install Menu | Installed OS -> Post-Install)
+  archx --post                Launch Post-Installation & Maintenance menu directly
+  archx --check | --diag      Run complete post-boot health & configuration check
+  archx --stellaris-gnome     Launch Full-Auto TUXEDO Stellaris (GNOME Wayland)
+  archx --stellaris-plasma    Launch Full-Auto TUXEDO Stellaris (KDE Plasma 6 Wayland)
+  archx --stellaris-cinnamon  Launch Full-Auto TUXEDO Stellaris (Cinnamon Wayland uniquement)
+  archx --stellaris-cosmic    Launch Full-Auto TUXEDO Stellaris (COSMIC Wayland)
+  archx --preset <file>       Preload TUXEDO preset file (hostname, user, autologin, bootloader...)
+  archx --lang <fr|en>        Set interface language (default: fr)
+  archx -i | --install        Install archx globally to /usr/local/bin/archx
+  archx -h | --help           Show this help
+EOF
+			exit 0
+		;;
+		"-i" | "--install")
+			echo "Installation globale de archx dans /usr/local/bin/archx et /usr/local/lib/archx..."
+			install -Dm755 "${0}" /usr/local/bin/archx
+			mkdir -p /usr/local/lib/archx
+			cp -rf "${libdir}/"* /usr/local/lib/archx/
+			if [ -n "${assetsdir}" ] && [ -d "${assetsdir}" ]; then
+				mkdir -p /usr/local/share/archx/assets
+				cp -rf "${assetsdir}/"* /usr/local/share/archx/assets/
+			fi
+			echo "archx installé ! Lancez 'sudo archx' ou 'sudo archx --check' depuis n'importe où."
+			exit 0
+		;;
+		"--check" | "--diag")
+			mode="check"
+		;;
+		"--post")
+			mode="post"
+		;;
+		"--stellaris-gnome")
+			mode="stellaris-gnome"
+		;;
+		"--stellaris-plasma")
+			mode="stellaris-plasma"
+		;;
+		"--stellaris-cinnamon")
+			mode="stellaris-cinnamon"
+		;;
+		"--stellaris-cosmic")
+			mode="stellaris-cosmic"
+		;;
+		"--preset")
+			shift
+			ARCHX_PRESET_FILE="${1}"
+		;;
+		"--lang")
+			shift
+			forced_lang="${1}"
+		;;
+	esac
+	shift
+done
+
+# Initialize language (French default)
+if [ "${forced_lang}" = "en" ]; then
+	load_strings_en
+else
+	load_strings_fr
+fi
+
+# Auto-detect Live ISO vs Already Installed OS
+if [ "${mode}" = "auto" ]; then
+	if [ -d /run/archiso ]; then
+		mode="live"
+	else
+		mode="post"
+	fi
+fi
+
+# Setup dialog color theme
+setup_dialog_theme(){
+	cat << 'EOF' > /tmp/dialog.archx
+use_shadow = OFF
+title_color = (BLACK,WHITE,OFF)
+button_label_active_color = (WHITE,BLUE,ON)
+button_label_inactive_color = (BLACK,WHITE,OFF)
+tag_color = (BLACK,WHITE,OFF)
+tag_selected_color = (WHITE,BLUE,ON)
+tag_key_color = (BLACK,WHITE,OFF)
+tag_key_selected_color = (WHITE,BLUE,ON)
+check_color = tag_color
+check_selected_color = tag_selected_color
+EOF
+	export DIALOGRC="/tmp/dialog.archx"
+}
+
+cleanup_dialog_theme(){
+	rm -f /tmp/dialog.archx
+}
+
+live_set_keymap(){
+	local sel
+	sel=$(dialog --backtitle "${apptitle}" --title "${txtsetkeymap}" --menu "" 0 0 0 \
+		"fr" "Français (AZERTY)" \
+		"fr-latin9" "Français Latin-9 (AZERTY)" \
+		"be-latin1" "Belge (AZERTY)" \
+		"ch" "Suisse (QWERTZ)" \
+		"us" "English US (QWERTY)" \
+		3>&1 1>&2 2>&3)
+	if [ "$?" = "0" ] && [ -n "${sel}" ]; then
+		loadkeys "${sel}" 2>/dev/null || true
+	fi
+}
+
+live_main_menu(){
+	local nextitem="${1:-1}"
+	while true; do
+		local options=()
+		options+=("1" "${txtmodeguided}")
+		options+=("2" "${txtmodestellarisgnome}")
+		options+=("3" "${txtmodestellarisplasma}")
+		options+=("4" "${txtmodestellariscinnamon}")
+		options+=("5" "${txtmodestellariscosmic}")
+		options+=("6" "Wi-Fi (iwctl)")
+		options+=("7" "${txtlangmenu}")
+		options+=("8" "${txtsetkeymap}")
+		options+=("9" "${txtreboot}")
+
+		local sel
+		sel=$(dialog --backtitle "${apptitle}" --title "${txtlivemainmenu}" \
+			--cancel-button "${txtexit}" --default-item "${nextitem}" \
+			--menu "Mode 100% UEFI / GPT — Choisissez votre mode d'installation :" 0 0 0 \
+			"${options[@]}" 3>&1 1>&2 2>&3)
+		if [ "$?" != "0" ]; then
+			clear
+			break
+		fi
+		case "${sel}" in
+			"1") menu_guided_install; nextitem="9" ;;
+			"2") launch_stellaris_profile "gnome"; nextitem="9" ;;
+			"3") launch_stellaris_profile "plasma"; nextitem="9" ;;
+			"4") launch_stellaris_profile "cinnamon"; nextitem="9" ;;
+			"5") launch_stellaris_profile "cosmic"; nextitem="9" ;;
+			"6") connect_wifi_interactive; nextitem="1" ;;
+			"7") menu_language; nextitem="1" ;;
+			"8") live_set_keymap; nextitem="1" ;;
+			"9")
+				if dialog --backtitle "${apptitle}" --title "${txtreboot}" --defaultno --yesno "${txtreboot} ?" 0 0; then
+					clear
+					umount -R /mnt 2>/dev/null || true
+					swapoff -a 2>/dev/null || true
+					reboot
+					break
+				fi
+			;;
+		esac
+	done
+}
+
+# ------------------------------------------------------------------------------
+# Execution Dispatch
+# ------------------------------------------------------------------------------
+if [ "${mode}" = "check" ]; then
+	run_archx_diagnostics
+	exit 0
+fi
+
+if [ "${mode}" = "post" ]; then
+	if ! command -v dialog >/dev/null 2>&1; then
+		echo "Installation de la dépendance requise : dialog..."
+		pacman -Sy --needed --noconfirm dialog
+	fi
+	setup_dialog_theme
+	menu_postinstall
+	cleanup_dialog_theme
+	exit 0
+fi
+
+# Live ISO bootstrap (100% UEFI + French AZERTY default + UTF-8 accents + NTP + Internet)
+echo "Initialisation archx (100% UEFI, clavier AZERTY fr, locale fr_FR.UTF-8, NTP, Pacman)..."
+if [ "${lang}" = "fr" ]; then
+	loadkeys fr 2>/dev/null || true
+	setfont eurlatgr 2>/dev/null || true
+	if ! locale -a 2>/dev/null | grep -qi '^fr_FR\.utf'; then
+		if [ -f /etc/locale.gen ]; then
+			sed -i 's/^#\(fr_FR.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+			sed -i 's/^#\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+			locale-gen >/dev/null 2>&1 || true
+		fi
+	fi
+	export LANG=fr_FR.UTF-8
+	export LC_ALL=fr_FR.UTF-8
+fi
+
+setup_dialog_theme
+preflight_live_checks
+optimize_pacman "/etc/pacman.conf"
+systemctl start pacman-init.service 2>/dev/null || true
+pacman -Sy --noconfirm archlinux-keyring 2>/dev/null || true
+if ! command -v dialog >/dev/null 2>&1 || ! command -v pacstrap >/dev/null 2>&1; then
+	pacman -S --needed --noconfirm arch-install-scripts dialog
+fi
+
+case "${mode}" in
+	"stellaris-gnome")
+		launch_stellaris_profile "gnome"
+	;;
+	"stellaris-plasma")
+		launch_stellaris_profile "plasma"
+	;;
+	"stellaris-cinnamon")
+		launch_stellaris_profile "cinnamon"
+	;;
+	"stellaris-cosmic")
+		launch_stellaris_profile "cosmic"
+	;;
+	*)
+		live_main_menu
+	;;
+esac
+cleanup_dialog_theme
+exit 0

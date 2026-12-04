@@ -1,0 +1,284 @@
+#!/bin/bash
+# ==============================================================================
+# archx — 100% UEFI Bootloader Engine (GRUB EFI, rEFInd, Limine, systemd-boot)
+# Shared by Guided Semi-Auto mode and Full-Auto Stellaris profiles
+# ==============================================================================
+
+detect_extra_kernel_params_mnt(){
+	local kparams=""
+	if [ -f "/mnt/etc/plymouth/plymouthd.conf" ] || arch-chroot /mnt pacman -Q plymouth &>/dev/null; then
+		kparams="quiet splash"
+	fi
+	if arch-chroot /mnt pacman -Q nvidia &>/dev/null || arch-chroot /mnt pacman -Q nvidia-open &>/dev/null || \
+	   arch-chroot /mnt pacman -Q nvidia-dkms &>/dev/null || arch-chroot /mnt pacman -Q nvidia-open-dkms &>/dev/null || \
+	   arch-chroot /mnt pacman -Q linux-cachyos-nvidia-open &>/dev/null || \
+	   find /mnt/usr/lib/modules -name "nvidia.ko*" 2>/dev/null | grep -q "nvidia"; then
+		kparams="${kparams:+${kparams} }nvidia-drm.modeset=1 nvidia-drm.fbdev=1"
+	fi
+	echo "${kparams}"
+}
+
+install_bootloader_uefi(){
+	local bl_type="${1:-grub}"
+	local custom_kparams="${2:-}"
+	local branding="${3:-Arch Linux (UEFI)}"
+
+	local extra_kparams="${custom_kparams}"
+	if [ -z "${extra_kparams}" ]; then
+		extra_kparams=$(detect_extra_kernel_params_mnt)
+	fi
+
+	local partuuid rootuuid
+	partuuid=$(blkid -s PARTUUID -o value "${realrootdev}" 2>/dev/null)
+	rootuuid=$(blkid -s UUID -o value "${realrootdev}" 2>/dev/null)
+
+	local installed_vmlinuz kfile kname
+	installed_vmlinuz=$(ls /mnt/boot/vmlinuz-* 2>/dev/null | head -n 1)
+	if [ -n "${installed_vmlinuz}" ]; then
+		kfile=$(basename "${installed_vmlinuz}")
+		kname="${kfile#vmlinuz-}"
+	else
+		kfile="vmlinuz-linux"
+		kname="linux"
+	fi
+
+	local ucode_img=""
+	if [ -f "/mnt/boot/intel-ucode.img" ]; then
+		ucode_img="intel-ucode.img"
+	elif [ -f "/mnt/boot/amd-ucode.img" ]; then
+		ucode_img="amd-ucode.img"
+	fi
+
+	local bootoptions_base="rw"
+	if [ "${luksroot:-0}" = "1" ]; then
+		local cid="${luksrootuuid:-${rootuuid}}"
+		bootoptions_base="rd.luks.name=${cid}=root cryptdevice=UUID=${cid}:root root=/dev/mapper/root ${bootoptions_base}"
+	else
+		bootoptions_base="root=PARTUUID=${partuuid} ${bootoptions_base}"
+	fi
+	local root_fstype
+	root_fstype=$(blkid -s TYPE -o value "${rootdev:-${realrootdev}}" 2>/dev/null || true)
+	if [ "${root_fstype}" = "btrfs" ]; then
+		bootoptions_base="${bootoptions_base} rootfstype=btrfs"
+	fi
+	if [ "${btrfs_root_subvols:-0}" = "1" ]; then
+		bootoptions_base="${bootoptions_base} rootflags=subvol=@"
+	fi
+
+	local bootoptions="${bootoptions_base}"
+	if [ -n "${extra_kparams}" ]; then
+		bootoptions="${bootoptions} ${extra_kparams}"
+	fi
+
+	# Keep Fallback boot options verbose (strip silent-boot params so errors remain visible when debugging)
+	local fallback_kparams
+	fallback_kparams=$(echo "${extra_kparams}" | sed -E 's/\b(quiet|splash|loglevel=0|rd\.udev\.log_level=0|systemd\.show_status=false|vt\.global_cursor_default=0)\b//g; s/  +/ /g; s/^ //; s/ $//')
+	local bootoptions_fallback="${bootoptions_base}"
+	if [ -n "${fallback_kparams}" ]; then
+		bootoptions_fallback="${bootoptions_fallback} ${fallback_kparams}"
+	fi
+
+	case "${bl_type}" in
+		"systemd-boot")
+			echo "Installation de systemd-boot EFI..."
+			arch-chroot /mnt bootctl --path=/boot install
+			mkdir -p /mnt/boot/loader/entries
+			cat << 'EOF' > /mnt/boot/loader/loader.conf
+default arch.conf
+timeout 3
+console-mode max
+editor no
+EOF
+			cat << EOF > /mnt/boot/loader/entries/arch.conf
+title   ${branding} (${kname})
+linux   /${kfile}
+EOF
+			[ -n "${ucode_img}" ] && echo "initrd  /${ucode_img}" >> /mnt/boot/loader/entries/arch.conf
+			cat << EOF >> /mnt/boot/loader/entries/arch.conf
+initrd  /initramfs-${kname}.img
+options ${bootoptions}
+EOF
+			cat << EOF > /mnt/boot/loader/entries/arch-fallback.conf
+title   ${branding} (${kname} Fallback)
+linux   /${kfile}
+EOF
+			[ -n "${ucode_img}" ] && echo "initrd  /${ucode_img}" >> /mnt/boot/loader/entries/arch-fallback.conf
+			cat << EOF >> /mnt/boot/loader/entries/arch-fallback.conf
+initrd  /initramfs-${kname}-fallback.img
+options ${bootoptions_fallback}
+EOF
+		;;
+
+		"refind")
+			echo "Installation de rEFInd EFI (+ thème OLED custom, refind.conf optimisé & icône os_arch.png)..."
+			arch-chroot /mnt pacman -S --needed --noconfirm refind efibootmgr 2>/dev/null || true
+			arch-chroot /mnt refind-install
+			local ucode_refind=""
+			[ -n "${ucode_img}" ] && ucode_refind="initrd=\\${ucode_img} "
+			cat << EOF > /mnt/boot/refind_linux.conf
+"${branding} (${kname})"          "${bootoptions} ${ucode_refind}initrd=\\initramfs-${kname}.img"
+"${branding} (${kname} Fallback)" "${bootoptions_fallback} ${ucode_refind}initrd=\\initramfs-${kname}-fallback.img"
+"${branding} (Terminal)"          "${bootoptions_fallback} ${ucode_refind}initrd=\\initramfs-${kname}.img systemd.unit=multi-user.target"
+EOF
+
+			# Deploy custom rEFInd OLED theme, optimized refind.conf, and kernel-matched os_arch.png icon
+			if [ -n "${assetsdir}" ] && [ -d "${assetsdir}/refind" ]; then
+				mkdir -p /mnt/boot/EFI/refind
+				if [ -d "${assetsdir}/refind/refind-theme-oled-me" ]; then
+					echo "Déploiement du thème rEFInd OLED personnalisé (/boot/EFI/refind/refind-theme-oled-me)..."
+					rm -rf /mnt/boot/EFI/refind/refind-theme-oled-me
+					cp -rf "${assetsdir}/refind/refind-theme-oled-me" /mnt/boot/EFI/refind/
+				fi
+				if [ -f "${assetsdir}/refind/refind.conf" ]; then
+					echo "Déploiement de refind.conf optimisé (timeout 3s, scan optimisé, thème OLED)..."
+					cp -f "${assetsdir}/refind/refind.conf" /mnt/boot/EFI/refind/refind.conf
+				fi
+				local custom_icon="${assetsdir}/refind/refind-theme-oled-me/icons/icons_custo/os_arch.png"
+				if [ -f "${custom_icon}" ]; then
+					for vk in /mnt/boot/vmlinuz-*; do
+						if [ -f "${vk}" ]; then
+							local vk_name
+							vk_name=$(basename "${vk}")
+							echo "Application de l'icône os_arch.png -> /boot/${vk_name}.png"
+							cp -f "${custom_icon}" "/mnt/boot/${vk_name}.png"
+						fi
+					done
+				fi
+
+				# Persistent Pacman hooks: auto-sync os_arch.png for future kernels & keep refind_x64.efi updated
+				mkdir -p /mnt/usr/local/bin /mnt/etc/pacman.d/hooks
+				cat << 'EOF' > /mnt/usr/local/bin/archx-refind-sync-icons
+#!/bin/bash
+ICON="/boot/EFI/refind/refind-theme-oled-me/icons/icons_custo/os_arch.png"
+[ -f "${ICON}" ] || exit 0
+for vk in /boot/vmlinuz-*; do
+	[ -f "${vk}" ] || continue
+	vk_name=$(basename "${vk}")
+	cp -f "${ICON}" "/boot/${vk_name}.png"
+done
+EOF
+				chmod 755 /mnt/usr/local/bin/archx-refind-sync-icons
+
+				cat << 'EOF' > /mnt/etc/pacman.d/hooks/95-archx-refind-icons.hook
+[Trigger]
+Operation=Install
+Operation=Upgrade
+Type=Path
+Target=usr/lib/modules/*/vmlinuz
+
+[Action]
+Description=Synchronisation de l'icône rEFInd os_arch.png pour les noyaux installés...
+When=PostTransaction
+Exec=/usr/local/bin/archx-refind-sync-icons
+EOF
+
+				cat << 'EOF' > /mnt/etc/pacman.d/hooks/96-archx-refind-upgrade.hook
+[Trigger]
+Operation=Upgrade
+Type=Package
+Target=refind
+
+[Action]
+Description=Mise à jour du binaire EFI rEFInd sur l'ESP...
+When=PostTransaction
+Exec=/usr/bin/refind-install
+EOF
+			fi
+		;;
+
+		"limine")
+			echo "Installation de Limine EFI..."
+			arch-chroot /mnt pacman -S --needed --noconfirm limine efibootmgr 2>/dev/null || true
+			mkdir -p /mnt/boot/EFI/limine
+			cp -f /mnt/usr/share/limine/BOOTX64.EFI /mnt/boot/EFI/limine/BOOTX64.EFI 2>/dev/null || true
+			local ucode_limine=""
+			[ -n "${ucode_img}" ] && ucode_limine="    module_path: boot():/${ucode_img}"
+
+			cat << EOF > /mnt/boot/limine.conf
+timeout: 3
+interface_branding: ${branding}
+
+/${branding} (${kname})
+    protocol: linux
+    kernel_path: boot():/${kfile}
+${ucode_limine}
+    module_path: boot():/initramfs-${kname}.img
+    cmdline: ${bootoptions}
+
+/${branding} (${kname} Fallback)
+    protocol: linux
+    kernel_path: boot():/${kfile}
+${ucode_limine}
+    module_path: boot():/initramfs-${kname}-fallback.img
+    cmdline: ${bootoptions_fallback}
+EOF
+			local boot_disk boot_partnum
+			boot_disk=$(get_parent_disk "${bootdev}")
+			boot_partnum=$(lsblk -no PARTN "${bootdev}" 2>/dev/null | head -n 1)
+			[ -z "${boot_partnum}" ] && boot_partnum="1"
+			arch-chroot /mnt efibootmgr --create --disk "${boot_disk}" --part "${boot_partnum}" \
+				--label "Arch Linux (Limine)" --loader '\EFI\limine\BOOTX64.EFI' --unicode 2>/dev/null || true
+
+			if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ]; then
+				arch-chroot /mnt pacman -S --needed --noconfirm limine-snapper-sync 2>/dev/null || true
+				arch-chroot /mnt systemctl enable limine-snapper-sync.service 2>/dev/null || true
+			fi
+		;;
+
+		*)
+			echo "Installation de GRUB EFI (+ os-prober Dual-Boot)..."
+			local grub_pkgs="grub efibootmgr os-prober"
+			if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ]; then
+				grub_pkgs+=" grub-btrfs inotify-tools"
+			fi
+			arch-chroot /mnt pacman -S --needed --noconfirm ${grub_pkgs} 2>/dev/null || true
+
+			local grub_def="/mnt/etc/default/grub"
+			if [ -f "${grub_def}" ]; then
+				for kp in ${extra_kparams}; do
+					if ! grep "^GRUB_CMDLINE_LINUX_DEFAULT=" "${grub_def}" | grep -q "${kp}"; then
+						sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=\"\(.*\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\1 ${kp}\"/" "${grub_def}"
+						sed -i 's/  */ /g' "${grub_def}"
+					fi
+				done
+				if [ "${luksroot:-0}" = "1" ]; then
+					local cid="${luksrootuuid:-${rootuuid}}"
+					sed -i "/^GRUB_CMDLINE_LINUX=/c\GRUB_CMDLINE_LINUX=\"rd.luks.name=${cid}=root cryptdevice=UUID=${cid}:root\"" "${grub_def}"
+				fi
+				sed -i 's/^#GRUB_DISABLE_OS_PROBER=false/GRUB_DISABLE_OS_PROBER=false/' "${grub_def}"
+				grep -q "^GRUB_DISABLE_OS_PROBER=false" "${grub_def}" || echo "GRUB_DISABLE_OS_PROBER=false" >> "${grub_def}"
+			fi
+
+			if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ]; then
+				arch-chroot /mnt systemctl enable grub-btrfsd.service 2>/dev/null || true
+			fi
+			arch-chroot /mnt grub-install --target=x86_64-efi --efi-directory=/boot --bootloader-id=GRUB --recheck
+			arch-chroot /mnt mkdir -p /boot/grub
+			arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg
+		;;
+	esac
+}
+
+menu_bootloaders_uefi(){
+	local options=()
+	options+=("grub" "GRUB EFI (os-prober Dual-Boot + grub-btrfs si snapshots)")
+	options+=("refind" "rEFInd EFI (Thème OLED custom + détection multi-OS)")
+	options+=("limine" "Limine EFI (Bootloader moderne CachyOS + snapshots)")
+	options+=("systemd-boot" "systemd-boot EFI (Léger & rapide)")
+
+	local sel
+	sel=$(dialog --backtitle "${apptitle}" --title "${txtbootloadermenu}" --cancel-button "${txtback}" --menu "" 0 0 0 \
+		"${options[@]}" \
+		3>&1 1>&2 2>&3)
+	if [ "$?" = "0" ]; then
+		local chosen_kparams=""
+		if dialog --backtitle "${apptitle}" --title "Optimisations Noyau (Perf / Lab / Silent Boot)" \
+			--yesno "Appliquer les paramètres noyau avancés (Silent Boot, nowatchdog, zswap=0, mitigations=off, ibt=off, split_lock_detect=off, rcu_lazy, pcie_aspm=off, nvme APST off, NVIDIA DPM=0) et désactiver IPv6 sur le réseau (via sysctl, loopback ::1 préservé) ?" 0 0; then
+			chosen_kparams="${ARCHX_PERF_KPARAMS}"
+			configure_disable_ipv6_sysctl "/mnt"
+		fi
+		clear
+		install_bootloader_uefi "${sel}" "${chosen_kparams}"
+		pressanykey
+	fi
+}

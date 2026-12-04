@@ -1,0 +1,5 @@
+out/
+*.iso
+dialog.*
+archx-preset.conf
+presets/*.conf
