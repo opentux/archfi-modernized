@@ -11,7 +11,7 @@ detect_extra_kernel_params_mnt(){
 	fi
 	if arch-chroot /mnt pacman -Q nvidia &>/dev/null || arch-chroot /mnt pacman -Q nvidia-open &>/dev/null || \
 	   arch-chroot /mnt pacman -Q nvidia-dkms &>/dev/null || arch-chroot /mnt pacman -Q nvidia-open-dkms &>/dev/null || \
-	   arch-chroot /mnt pacman -Q linux-cachyos-nvidia-open &>/dev/null || \
+	   arch-chroot /mnt pacman -Q nvidia-580xx-dkms &>/dev/null || arch-chroot /mnt pacman -Q linux-cachyos-nvidia-open &>/dev/null || \
 	   find /mnt/usr/lib/modules -name "nvidia.ko*" 2>/dev/null | grep -q "nvidia"; then
 		kparams="${kparams:+${kparams} }nvidia-drm.modeset=1 nvidia-drm.fbdev=1"
 	fi
@@ -55,6 +55,17 @@ install_bootloader_uefi(){
 		bootoptions_base="rd.luks.name=${cid}=root cryptdevice=UUID=${cid}:root root=/dev/mapper/root ${bootoptions_base}"
 	else
 		bootoptions_base="root=PARTUUID=${partuuid} ${bootoptions_base}"
+	fi
+	# Ensure LUKS hook is present in mkinitcpio.conf (safety net when Guided mode skips CachyOS tweaks)
+	if { [ "${luksroot:-0}" = "1" ] || [ "${luksdrive:-0}" = "1" ]; } && [ -f /mnt/etc/mkinitcpio.conf ]; then
+		if ! grep -Eq '^HOOKS=.*(sd-encrypt|encrypt)' /mnt/etc/mkinitcpio.conf; then
+			if grep -Eq '^HOOKS=.*systemd' /mnt/etc/mkinitcpio.conf; then
+				sed -i 's/\(^HOOKS=.*block\)/\1 sd-encrypt/' /mnt/etc/mkinitcpio.conf
+			else
+				sed -i 's/\(^HOOKS=.*block\)/\1 encrypt/' /mnt/etc/mkinitcpio.conf
+			fi
+			arch-chroot /mnt mkinitcpio -P
+		fi
 	fi
 	local root_fstype
 	root_fstype=$(blkid -s TYPE -o value "${rootdev:-${realrootdev}}" 2>/dev/null || true)
@@ -167,7 +178,7 @@ Type=Path
 Target=usr/lib/modules/*/vmlinuz
 
 [Action]
-Description=Synchronisation de l'icône rEFInd os_arch.png pour les noyaux installés...
+Description=Syncing rEFInd os_arch.png icon for installed kernels...
 When=PostTransaction
 Exec=/usr/local/bin/archx-refind-sync-icons
 EOF
@@ -179,7 +190,7 @@ Type=Package
 Target=refind
 
 [Action]
-Description=Mise à jour du binaire EFI rEFInd sur l'ESP...
+Description=Updating rEFInd EFI binary on the ESP...
 When=PostTransaction
 Exec=/usr/bin/refind-install
 EOF
@@ -191,8 +202,6 @@ EOF
 			arch-chroot /mnt pacman -S --needed --noconfirm limine efibootmgr 2>/dev/null || true
 			mkdir -p /mnt/boot/EFI/limine
 			cp -f /mnt/usr/share/limine/BOOTX64.EFI /mnt/boot/EFI/limine/BOOTX64.EFI 2>/dev/null || true
-			local ucode_limine=""
-			[ -n "${ucode_img}" ] && ucode_limine="    module_path: boot():/${ucode_img}"
 
 			cat << EOF > /mnt/boot/limine.conf
 timeout: 3
@@ -200,15 +209,19 @@ interface_branding: ${branding}
 
 /${branding} (${kname})
     protocol: linux
-    kernel_path: boot():/${kfile}
-${ucode_limine}
+    path: boot():/${kfile}
+EOF
+			[ -n "${ucode_img}" ] && echo "    module_path: boot():/${ucode_img}" >> /mnt/boot/limine.conf
+			cat << EOF >> /mnt/boot/limine.conf
     module_path: boot():/initramfs-${kname}.img
     cmdline: ${bootoptions}
 
 /${branding} (${kname} Fallback)
     protocol: linux
-    kernel_path: boot():/${kfile}
-${ucode_limine}
+    path: boot():/${kfile}
+EOF
+			[ -n "${ucode_img}" ] && echo "    module_path: boot():/${ucode_img}" >> /mnt/boot/limine.conf
+			cat << EOF >> /mnt/boot/limine.conf
     module_path: boot():/initramfs-${kname}-fallback.img
     cmdline: ${bootoptions_fallback}
 EOF
@@ -220,7 +233,8 @@ EOF
 				--label "Arch Linux (Limine)" --loader '\EFI\limine\BOOTX64.EFI' --unicode 2>/dev/null || true
 
 			if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ]; then
-				arch-chroot /mnt pacman -S --needed --noconfirm limine-snapper-sync 2>/dev/null || true
+				printf '\n//Snapshots\n' >> /mnt/boot/limine.conf
+				arch-chroot /mnt pacman -S --needed --noconfirm limine-snapper-sync inotify-tools 2>/dev/null || true
 				arch-chroot /mnt systemctl enable limine-snapper-sync.service 2>/dev/null || true
 			fi
 		;;

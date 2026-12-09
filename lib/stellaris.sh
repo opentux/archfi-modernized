@@ -715,7 +715,7 @@ EOF
 		libdvdcss x264 x265 aom dav1d svt-av1 lame flac opus vorbis-tools \
 		ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji \
 		noto-fonts-extra ttf-ubuntu-font-family ttf-fira-code ttf-jetbrains-mono \
-		ttf-roboto cantarell-fonts gnu-free-fonts
+		ttf-roboto adwaita-fonts cantarell-fonts gnu-free-fonts
 
 	# [10/15] Desktop Environment (vital core decoupled from extra apps for Arch rolling resilience)
 	if [ "${STELLARIS_DE}" = "gnome" ]; then
@@ -723,7 +723,7 @@ EOF
 		arch-chroot /mnt pacman -S --needed --noconfirm \
 			gnome-shell gnome-session gnome-control-center gnome-settings-daemon \
 			nautilus gnome-terminal gnome-console gnome-tweaks gnome-text-editor \
-			loupe evince file-roller gnome-calculator gnome-system-monitor \
+			loupe papers file-roller gnome-calculator gnome-system-monitor \
 			gnome-disk-utility gnome-keyring gnome-backgrounds nm-connection-editor \
 			gdm gnome-software flatpak xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk \
 			gnome-shell-extension-appindicator adw-gtk-theme
@@ -856,7 +856,7 @@ EOF
 		echo ">>> [10/15] Cinnamon 100% Wayland (socle GTK/GNOME), thèmes sombres, Flatpaks & apps..."
 		arch-chroot /mnt pacman -S --needed --noconfirm \
 			cinnamon cinnamon-translations nemo nemo-fileroller nemo-image-converter nemo-share \
-			xed xreader xviewer xviewer-plugins \
+			xed xreader xviewer xviewer-plugins xorg-xwayland \
 			gnome-terminal gnome-console gnome-text-editor gnome-calculator gnome-disk-utility \
 			gnome-keyring gnome-backgrounds file-roller nm-connection-editor blueman \
 			adw-gtk-theme papirus-icon-theme gdm gnome-software flatpak \
@@ -876,7 +876,7 @@ Type=Package
 Target=cinnamon
 
 [Action]
-Description=Maintien du mode Cinnamon Wayland uniquement (masquage session X11)...
+Description=Enforcing Cinnamon Wayland-only mode (hiding legacy X11 session)...
 When=PostTransaction
 Exec=/bin/sh -c 'if [ -f /usr/share/xsessions/cinnamon.desktop ] && ! grep -q "^Hidden=true" /usr/share/xsessions/cinnamon.desktop; then echo "Hidden=true" >> /usr/share/xsessions/cinnamon.desktop; fi'
 EOF

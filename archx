@@ -89,7 +89,7 @@ Usage:
   archx --check | --diag      Run complete post-boot health & configuration check
   archx --stellaris-gnome     Launch Full-Auto TUXEDO Stellaris (GNOME Wayland)
   archx --stellaris-plasma    Launch Full-Auto TUXEDO Stellaris (KDE Plasma 6 Wayland)
-  archx --stellaris-cinnamon  Launch Full-Auto TUXEDO Stellaris (Cinnamon Wayland uniquement)
+  archx --stellaris-cinnamon  Launch Full-Auto TUXEDO Stellaris (Cinnamon Wayland only)
   archx --stellaris-cosmic    Launch Full-Auto TUXEDO Stellaris (COSMIC Wayland)
   archx --preset <file>       Preload TUXEDO preset file (hostname, user, autologin, bootloader...)
   archx --lang <fr|en>        Set interface language (default: fr)

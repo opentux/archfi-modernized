@@ -1,46 +1,46 @@
 # ==============================================================================
-# archx-preset.conf — Exemple de profil de présélection (TUXEDO Stellaris / Lab)
+# archx-preset.conf — Example Preset Profile (TUXEDO Stellaris / Lab)
 # ==============================================================================
-# Deux modes d'utilisation (tous les fichiers .conf personnels sont ignorés par Git) :
-#   1. Profil unique : copiez ce fichier en './archx-preset.conf' avant ./build-iso.sh
-#      -> embarqué automatiquement dans /root/archx-preset.conf de l'ISO.
-#   2. Multi-machines (ex: 3 TUXEDO Stellaris) : créez un dossier './presets/' et
-#      déposez-y un fichier .conf par PC (ex: presets/stellaris-275hx.conf,
-#      presets/stellaris-14900hx.conf, presets/stellaris-11gen.conf) avant ./build-iso.sh
-#      -> embarqués dans /root/presets/ et proposés dans un menu de choix rapide !
-#   3. Ou passé explicitement : archx --stellaris-gnome --preset /chemin/mon-preset.conf
+# Usage modes (all personal .conf files are ignored by Git):
+#   1. Single profile: copy this file to './archx-preset.conf' before ./build-iso.sh
+#      -> automatically baked into /root/archx-preset.conf inside the Live ISO.
+#   2. Multi-machine (e.g. 3 TUXEDO Stellaris laptops): create a './presets/' directory
+#      and drop one .conf file per machine (e.g. presets/stellaris-275hx.conf,
+#      presets/stellaris-14900hx.conf, presets/stellaris-11gen.conf) before ./build-iso.sh
+#      -> baked into /root/presets/ and offered in a quick selection menu!
+#   3. Or pass explicitly: archx --stellaris-gnome --preset /path/to/my-preset.conf
 #
-# Sécurité : le partitionnement et le formatage du disque restent TOUJOURS
-# confirmés manuellement pour éviter toute perte de données accidentelle.
+# Safety: disk partitioning and formatting ALWAYS require manual confirmation
+# to prevent accidental data loss.
 # ==============================================================================
 
-# Nom de la machine (ex: stellaris16, stellaris17, stellaris14)
+# Machine hostname (e.g. stellaris16, stellaris17, stellaris14)
 PRESET_HOSTNAME="stellaris16"
 
-# Compte utilisateur principal (minuscules)
+# Primary user account (lowercase)
 PRESET_USER="opentux"
 
-# Activer sudo sans mot de passe (1 = Oui, 0 = Non)
+# Enable passwordless sudo (1 = Yes, 0 = No)
 PRESET_USER_NOPASSWD="1"
 
-# Valider / ouvrir automatiquement la session utilisateur par défaut au démarrage
-# (Auto-login sur GNOME/GDM, Plasma/SDDM, Cinnamon Wayland/GDM, COSMIC/cosmic-greeter)
-# 1 = Activé (connexion auto), 0 = Désactivé (écran de connexion normal)
+# Automatically log into the default user session at boot
+# (Auto-login on GNOME/GDM, Plasma/SDDM, Cinnamon Wayland/GDM, COSMIC/cosmic-greeter)
+# 1 = Enabled (auto-login), 0 = Disabled (standard login screen)
 PRESET_AUTOLOGIN="0"
 
-# Optionnel (uniquement si PRESET_AUTOLOGIN="1") :
-# 1 = Initialise un trousseau par défaut non verrouillé (évite la popup
-#     "Déverrouillez le trousseau de connexion" au lancement de Chrome/Vivaldi/Bitwarden)
-# 0 = Comportement standard chiffré
+# Optional (only when PRESET_AUTOLOGIN="1"):
+# 1 = Initialize an unlocked default keyring (avoids the "Unlock login keyring"
+#     popup when launching Chrome/Vivaldi/Bitwarden)
+# 0 = Standard encrypted keyring behavior
 PRESET_UNLOCK_KEYRING="0"
 
-# Bootloader UEFI par défaut : refind | grub | limine | systemd-boot
+# Default UEFI bootloader: refind | grub | limine | systemd-boot
 PRESET_BOOTLOADER="refind"
 
-# Optionnel : si "1", saute les écrans hostname / utilisateur / sudo / autologin / bootloader
-# et ne demande plus que le mot de passe (sauf si PRESET_USER_PASS est aussi renseigné)
+# Optional: if "1", skips the hostname / user / sudo / autologin / bootloader prompts
+# and only asks for passwords (unless PRESET_USER_PASS is also set)
 PRESET_SKIP_PROMPTS="0"
 
-# Optionnel (décommentez uniquement sur un support privé non partagé !)
+# Optional (uncomment only on private, unshared media!)
 # PRESET_USER_PASS=""
 # PRESET_ROOT_PASS=""

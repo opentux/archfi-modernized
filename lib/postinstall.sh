@@ -74,7 +74,8 @@ post_menu_gpu(){
 	options+=("hybrid-intel-nvidia" "${txtgpuhybridintel}")
 	options+=("hybrid-amd-nvidia" "${txtgpuhybridamd}")
 	options+=("nvidia-open" "${txtgpunvidiaopen}")
-	options+=("nvidia-dkms" "${txtgpunvidiadkms}")
+	options+=("nvidia-open-dkms" "${txtgpunvidiadkms}")
+	options+=("nvidia-580xx" "${txtgpunvidialegacy}")
 	options+=("intel" "${txtgpuintel}")
 	options+=("amd" "${txtgpuamd}")
 	options+=("vm" "${txtgpuvm}")
@@ -88,7 +89,9 @@ post_menu_gpu(){
 		local nv_open_pkg="nvidia-open"
 		if pacman -Q linux-cachyos &>/dev/null && pacman -Si linux-cachyos-nvidia-open &>/dev/null; then
 			nv_open_pkg="linux-cachyos-nvidia-open"
-		elif pacman -Q linux-zen linux-lts linux-hardened linux-cachyos &>/dev/null || ! pacman -Q linux &>/dev/null; then
+		elif pacman -Q linux-zen &>/dev/null || pacman -Q linux-lts &>/dev/null || \
+		     pacman -Q linux-hardened &>/dev/null || pacman -Q linux-cachyos &>/dev/null || \
+		     ! pacman -Q linux &>/dev/null; then
 			nv_open_pkg="nvidia-open-dkms"
 			install_kernel_headers_and_dkms_local
 		fi
@@ -112,10 +115,17 @@ post_menu_gpu(){
 				pacman -S --needed --noconfirm "${nv_open_pkg}" nvidia-utils lib32-nvidia-utils nvidia-settings
 				configure_nvidia_local
 			;;
-			"nvidia-dkms")
+			"nvidia-open-dkms")
 				install_kernel_headers_and_dkms_local
-				pacman -S --needed --noconfirm nvidia-dkms nvidia-utils lib32-nvidia-utils nvidia-settings
+				pacman -S --needed --noconfirm nvidia-open-dkms nvidia-utils lib32-nvidia-utils nvidia-settings
 				configure_nvidia_local
+			;;
+			"nvidia-580xx")
+				if check_regular_user; then
+					install_kernel_headers_and_dkms_local
+					install_aur_pkgs_local "${target_user}" nvidia-580xx-dkms nvidia-580xx-utils lib32-nvidia-580xx-utils nvidia-580xx-settings
+					configure_nvidia_local
+				fi
 			;;
 			"intel")
 				pacman -S --needed --noconfirm mesa lib32-mesa intel-media-driver libva-intel-driver libva-utils vdpauinfo vulkan-intel lib32-vulkan-intel
@@ -222,7 +232,7 @@ EOF
 				pacman -S --needed --noconfirm \
 					gnome-shell gnome-session gnome-control-center gnome-settings-daemon \
 					nautilus gnome-terminal gnome-console gnome-tweaks gnome-text-editor \
-					loupe evince file-roller gnome-calculator gnome-system-monitor \
+					loupe papers file-roller gnome-calculator gnome-system-monitor \
 					gnome-disk-utility gnome-keyring gnome-backgrounds nm-connection-editor \
 					adw-gtk-theme gnome-shell-extension-appindicator \
 					xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk gdm
@@ -272,12 +282,16 @@ EOF
 			"cinnamon")
 				pacman -S --needed --noconfirm \
 					cinnamon cinnamon-translations nemo nemo-fileroller nemo-image-converter nemo-share \
-					xed xreader xviewer xviewer-plugins \
+					xed xreader xviewer xviewer-plugins xorg-xwayland \
 					gnome-terminal gnome-console gnome-text-editor gnome-calculator gnome-disk-utility \
 					gnome-keyring gnome-backgrounds file-roller nm-connection-editor blueman \
 					adw-gtk-theme papirus-icon-theme gdm \
 					xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-xapp
 				mkdir -p /etc/gdm /etc/dconf/profile /etc/dconf/db/local.d /etc/skel/.config/gtk-3.0 /etc/skel/.config/gtk-4.0
+				cat << 'EOF' > /etc/dconf/profile/user
+user-db:user
+system-db:local
+EOF
 				cat << 'EOF' > /etc/gdm/custom.conf
 [daemon]
 WaylandEnable=true
@@ -295,6 +309,27 @@ icon-theme='Papirus-Dark'
 gtk-theme='adw-gtk3-dark'
 icon-theme='Papirus-Dark'
 EOF
+				cat << 'EOF' > /etc/skel/.config/gtk-3.0/settings.ini
+[Settings]
+gtk-theme-name=adw-gtk3-dark
+gtk-icon-theme-name=Papirus-Dark
+gtk-application-prefer-dark-theme=1
+EOF
+				cat << 'EOF' > /etc/skel/.config/gtk-4.0/settings.ini
+[Settings]
+gtk-theme-name=adw-gtk3-dark
+gtk-icon-theme-name=Papirus-Dark
+gtk-application-prefer-dark-theme=1
+EOF
+				for u_home in /home/*; do
+					if [ -d "${u_home}" ]; then
+						local u_name=$(basename "${u_home}")
+						mkdir -p "${u_home}/.config/gtk-3.0" "${u_home}/.config/gtk-4.0"
+						cp -f /etc/skel/.config/gtk-3.0/settings.ini "${u_home}/.config/gtk-3.0/settings.ini"
+						cp -f /etc/skel/.config/gtk-4.0/settings.ini "${u_home}/.config/gtk-4.0/settings.ini"
+						chown -R "${u_name}:${u_name}" "${u_home}/.config" 2>/dev/null || true
+					fi
+				done
 				dconf update 2>/dev/null || true
 				systemctl enable gdm.service 2>/dev/null || true
 			;;
@@ -333,7 +368,7 @@ EOF
 				systemctl enable lightdm.service 2>/dev/null || true
 			;;
 			"hyprland")
-				pacman -S --needed --noconfirm hyprland waybar kitty rofi-wayland dunst xdg-desktop-portal-hyprland polkit-kde-agent
+				pacman -S --needed --noconfirm hyprland waybar kitty rofi dunst xdg-desktop-portal-hyprland polkit-kde-agent
 			;;
 		esac
 
@@ -350,7 +385,7 @@ post_menu_fonts(){
 		pacman -S --needed --noconfirm \
 			ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji \
 			noto-fonts-extra ttf-ubuntu-font-family ttf-fira-code ttf-jetbrains-mono \
-			ttf-roboto cantarell-fonts gnu-free-fonts fontconfig
+			ttf-roboto adwaita-fonts cantarell-fonts gnu-free-fonts fontconfig
 		fc-cache -fv
 		pressanykey
 	fi
@@ -690,6 +725,7 @@ post_menu_virt(){
 				install_cockpit_suite "" "${target_u}"
 			;;
 			"vmware")
+				install_kernel_headers_and_dkms_local
 				install_vmware_workstation_suite "" "${target_u}"
 			;;
 		esac

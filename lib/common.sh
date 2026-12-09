@@ -593,7 +593,7 @@ append_kernel_cmdline(){
 		for kp in ${params}; do
 			if ! grep "^GRUB_CMDLINE_LINUX_DEFAULT=" "${target_root}/etc/default/grub" | grep -q "${kp}"; then
 				sed -i "s/^GRUB_CMDLINE_LINUX_DEFAULT=\"\(.*\)\"/GRUB_CMDLINE_LINUX_DEFAULT=\"\1 ${kp}\"/" "${target_root}/etc/default/grub"
-				sed -i 's/  */ /g' "${target_root}/etc/default/grub"
+				sed -i '/^GRUB_CMDLINE_LINUX_DEFAULT=/ s/  */ /g' "${target_root}/etc/default/grub"
 				modified="1"
 			fi
 		done
@@ -610,7 +610,12 @@ append_kernel_cmdline(){
 	if [ -d "${target_root}/boot/loader/entries" ]; then
 		for entry in "${target_root}"/boot/loader/entries/*.conf; do
 			if [ -f "${entry}" ]; then
+				local is_fallback=0
+				[[ "$(basename "${entry}")" == *fallback* ]] && is_fallback=1
 				for kp in ${params}; do
+					if [ "${is_fallback}" = "1" ] && { [ "${kp}" = "quiet" ] || [ "${kp}" = "splash" ]; }; then
+						continue
+					fi
 					if ! grep "^options" "${entry}" | grep -q "${kp}"; then
 						sed -i "/^options/ s/$/ ${kp}/" "${entry}"
 					fi
@@ -622,20 +627,34 @@ append_kernel_cmdline(){
 	# 3. rEFInd
 	if [ -f "${target_root}/boot/refind_linux.conf" ]; then
 		for kp in ${params}; do
-			if ! grep -q "${kp}" "${target_root}/boot/refind_linux.conf"; then
-				sed -i "s|\"$| ${kp}\"|" "${target_root}/boot/refind_linux.conf"
+			if [ "${kp}" = "quiet" ] || [ "${kp}" = "splash" ]; then
+				if ! head -n 1 "${target_root}/boot/refind_linux.conf" | grep -q "${kp}"; then
+					sed -i "1 s|\"$| ${kp}\"|" "${target_root}/boot/refind_linux.conf"
+				fi
+			else
+				if ! grep -q "${kp}" "${target_root}/boot/refind_linux.conf"; then
+					sed -i "s|\"$| ${kp}\"|" "${target_root}/boot/refind_linux.conf"
+				fi
 			fi
 		done
 	fi
 
 	# 4. Limine
-	if [ -f "${target_root}/boot/limine.conf" ]; then
-		for kp in ${params}; do
-			if ! grep "^    cmdline:" "${target_root}/boot/limine.conf" | grep -q "${kp}"; then
-				sed -i "/^    cmdline:/ s/$/ ${kp}/" "${target_root}/boot/limine.conf"
-			fi
-		done
-	fi
+	for limine_cfg in "${target_root}/boot/limine.conf" "${target_root}/boot/EFI/limine/limine.conf"; do
+		if [ -f "${limine_cfg}" ]; then
+			for kp in ${params}; do
+				if [ "${kp}" = "quiet" ] || [ "${kp}" = "splash" ]; then
+					if ! grep -m 1 "^    cmdline:" "${limine_cfg}" | grep -q "${kp}"; then
+						sed -i "0,/^    cmdline:/ s/$/ ${kp}/" "${limine_cfg}"
+					fi
+				else
+					if ! grep "^    cmdline:" "${limine_cfg}" | grep -q "${kp}"; then
+						sed -i "/^    cmdline:/ s/$/ ${kp}/" "${limine_cfg}"
+					fi
+				fi
+			done
+		fi
+	done
 }
 
 optimize_mkinitcpio_plymouth(){
@@ -672,9 +691,9 @@ EOF
 		fi
 		[ "${has_nvidia}" = "1" ] && modules_list="nvme nvidia nvidia_modeset nvidia_uvm nvidia_drm"
 
-		local hooks_list="systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems"
-		if grep -q "encrypt" "${mkconf}" || [ "${luksroot:-0}" = "1" ] || [ "${luksdrive:-0}" = "1" ]; then
-			hooks_list="systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block sd-encrypt filesystems"
+		local hooks_list="base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems fsck"
+		if grep -Eq '^HOOKS=.*(sd-encrypt|encrypt)' "${mkconf}" || [ "${luksroot:-0}" = "1" ] || [ "${luksdrive:-0}" = "1" ]; then
+			hooks_list="base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block sd-encrypt filesystems fsck"
 		fi
 
 		if grep -q "^MODULES=" "${mkconf}"; then
@@ -760,8 +779,8 @@ dns=dnsmasq
 EOF
 
 	cat << 'EOF' > "${target_root}/etc/NetworkManager/dnsmasq.d/00-archx-cache.conf"
-# Cache DNS local haut débit (Steam, web, pacman) strictement sur loopback
-# Compatible avec libvirt (virbr0 sur 192.168.122.1:53) et Podman aardvark-dns
+# High-speed local DNS cache (Steam, web, pacman) strictly on loopback
+# Compatible with libvirt (virbr0 on 192.168.122.1:53) and Podman aardvark-dns
 bind-interfaces
 listen-address=127.0.0.1
 interface=lo
@@ -1247,7 +1266,7 @@ install_vmware_workstation_suite(){
 	echo "Installation de VMware Workstation (vmware-keymaps + vmware-workstation + services réseau & USB)..."
 
 	if [ -n "${target_root}" ]; then
-		arch-chroot "${target_root}" pacman -S --needed --noconfirm fuse2 pcsclite gtkmm3 2>/dev/null || true
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm dkms fuse2 pcsclite gtkmm3 2>/dev/null || true
 		for vpkg in vmware-keymaps vmware-workstation; do
 			if ! arch-chroot "${target_root}" pacman -S --needed --noconfirm "${vpkg}" 2>/dev/null; then
 				if [ -n "${target_user}" ]; then
@@ -1259,7 +1278,7 @@ install_vmware_workstation_suite(){
 		arch-chroot "${target_root}" systemctl enable vmware-networks.service 2>/dev/null || true
 		arch-chroot "${target_root}" systemctl enable vmware-usbarbitrator.service 2>/dev/null || true
 	else
-		pacman -S --needed --noconfirm fuse2 pcsclite gtkmm3 2>/dev/null || true
+		pacman -S --needed --noconfirm dkms fuse2 pcsclite gtkmm3 2>/dev/null || true
 		for vpkg in vmware-keymaps vmware-workstation; do
 			if ! pacman -S --needed --noconfirm "${vpkg}" 2>/dev/null; then
 				if [ -n "${target_user}" ]; then
