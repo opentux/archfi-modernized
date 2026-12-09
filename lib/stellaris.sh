@@ -13,10 +13,12 @@ launch_stellaris_profile(){
 		*)          STELLARIS_DE="plasma"; de_label="KDE Plasma 6 (Wayland)" ;;
 	esac
 
-	target_hostname="stellaris"
+	target_hostname="workstation"
 	target_user=""
 	target_user_pass=""
 	target_root_pass=""
+	target_user_pass_is_hash="0"
+	target_root_pass_is_hash="0"
 	target_user_nopasswd="1"
 	target_autologin="0"
 	target_unlock_keyring="0"
@@ -126,7 +128,7 @@ stellaris_select_preset(){
 }
 
 stellaris_collect_inputs(){
-	local def_hostname="stellaris"
+	local def_hostname="workstation"
 	local def_user=""
 	local def_nopasswd="1"
 	local def_autologin="0"
@@ -135,11 +137,13 @@ stellaris_collect_inputs(){
 	local preset_skip="0"
 	local preset_user_pass=""
 	local preset_root_pass=""
+	local preset_user_pass_hash=""
+	local preset_root_pass_hash=""
 	local preset_file=""
 
 	if preset_file=$(stellaris_select_preset); then
 		local PRESET_HOSTNAME="" PRESET_USER="" PRESET_USER_NOPASSWD="" PRESET_AUTOLOGIN="" PRESET_UNLOCK_KEYRING="" PRESET_BOOTLOADER=""
-		local PRESET_SKIP_PROMPTS="0" PRESET_USER_PASS="" PRESET_ROOT_PASS=""
+		local PRESET_SKIP_PROMPTS="0" PRESET_USER_PASS="" PRESET_ROOT_PASS="" PRESET_USER_PASS_HASH="" PRESET_ROOT_PASS_HASH=""
 		# shellcheck disable=SC1090
 		source "${preset_file}" 2>/dev/null || true
 		[ -n "${PRESET_HOSTNAME}" ] && def_hostname="${PRESET_HOSTNAME}"
@@ -151,6 +155,8 @@ stellaris_collect_inputs(){
 		[ -n "${PRESET_SKIP_PROMPTS}" ] && preset_skip="${PRESET_SKIP_PROMPTS}"
 		[ -n "${PRESET_USER_PASS}" ] && preset_user_pass="${PRESET_USER_PASS}"
 		[ -n "${PRESET_ROOT_PASS}" ] && preset_root_pass="${PRESET_ROOT_PASS}"
+		[ -n "${PRESET_USER_PASS_HASH}" ] && preset_user_pass_hash="${PRESET_USER_PASS_HASH}"
+		[ -n "${PRESET_ROOT_PASS_HASH}" ] && preset_root_pass_hash="${PRESET_ROOT_PASS_HASH}"
 	fi
 
 	if [ "${preset_skip}" = "1" ] && [ -n "${def_hostname}" ] && [[ "${def_user}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
@@ -167,7 +173,7 @@ stellaris_collect_inputs(){
 
 		while true; do
 			target_user=$(dialog --backtitle "${apptitle}" --title "Création du compte utilisateur" \
-				--inputbox "Entrez le nom d'utilisateur principal (minuscules, ex: opentux) :" 0 0 "${def_user}" 3>&1 1>&2 2>&3)
+				--inputbox "Entrez le nom d'utilisateur principal (minuscules, ex: archuser) :" 0 0 "${def_user}" 3>&1 1>&2 2>&3)
 			[ "$?" != "0" ] && return 1
 			if [[ "${target_user}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
 				break
@@ -178,9 +184,29 @@ stellaris_collect_inputs(){
 		done
 	fi
 
-	if [ -n "${preset_user_pass}" ]; then
+	if [ -n "${preset_user_pass_hash}" ]; then
+		target_user_pass="${preset_user_pass_hash}"
+		target_user_pass_is_hash="1"
+		if [ -n "${preset_root_pass_hash}" ]; then
+			target_root_pass="${preset_root_pass_hash}"
+			target_root_pass_is_hash="1"
+		elif [ -n "${preset_root_pass}" ]; then
+			target_root_pass="${preset_root_pass}"
+			target_root_pass_is_hash="0"
+		else
+			target_root_pass="${preset_user_pass_hash}"
+			target_root_pass_is_hash="1"
+		fi
+	elif [ -n "${preset_user_pass}" ]; then
 		target_user_pass="${preset_user_pass}"
-		target_root_pass="${preset_root_pass:-${preset_user_pass}}"
+		target_user_pass_is_hash="0"
+		if [ -n "${preset_root_pass_hash}" ]; then
+			target_root_pass="${preset_root_pass_hash}"
+			target_root_pass_is_hash="1"
+		else
+			target_root_pass="${preset_root_pass:-${preset_user_pass}}"
+			target_root_pass_is_hash="0"
+		fi
 	else
 		while true; do
 			local p1 p2
@@ -251,10 +277,10 @@ stellaris_collect_inputs(){
 		fi
 
 		local bl_options=()
-		bl_options+=("refind" "rEFInd EFI (Thème OLED custom + hooks auto + multi-OS)")
-		bl_options+=("grub" "GRUB EFI (os-prober Dual-Boot + grub-btrfs si snapshots)")
-		bl_options+=("limine" "Limine EFI (Bootloader moderne CachyOS + snapshots)")
-		bl_options+=("systemd-boot" "systemd-boot EFI (Léger & rapide)")
+		bl_options+=("refind" "${txtrefinddesc}")
+		bl_options+=("grub" "${txtgrubdesc}")
+		bl_options+=("limine" "${txtliminedesc}")
+		bl_options+=("systemd-boot" "${txtsystemdbootdesc}")
 		target_bootloader=$(dialog --backtitle "${apptitle}" --title "Chargeur d'amorçage UEFI (Bootloader)" \
 			--default-item "${def_bootloader}" --menu "Choisissez le bootloader UEFI à installer automatiquement :" 0 0 0 \
 			"${bl_options[@]}" 3>&1 1>&2 2>&3)
@@ -298,14 +324,19 @@ EOF
 			fi
 		;;
 		"plasma")
-			mkdir -p /mnt/etc/sddm.conf.d
+			mkdir -p /mnt/etc/plasmalogin.conf.d
 			if [ "${autologin}" = "1" ]; then
-				echo "Activation de la connexion automatique SDDM (${user} -> plasma)..."
-				cat << EOF > /mnt/etc/sddm.conf.d/10-archx-autologin.conf
+				echo "Activation de la connexion automatique plasma-login-manager (${user} -> plasma.desktop)..."
+				cat << EOF > /mnt/etc/plasmalogin.conf.d/10-archx-autologin.conf
 [Autologin]
 User=${user}
-Session=plasma
-Relogin=false
+Session=plasma.desktop
+EOF
+			else
+				cat << EOF > /mnt/etc/plasmalogin.conf.d/10-archx-defaults.conf
+[Greeter]
+PreselectedUser=${user}
+PreselectedSession=plasma.desktop
 EOF
 			fi
 		;;
@@ -650,10 +681,18 @@ EOF
 
 	# [7/15] Root & User + Sudoers + Fastfetch
 	echo ">>> [7/15] Comptes root & ${target_user}, sudoers et fastfetch..."
-	echo "root:${target_root_pass}" | arch-chroot /mnt chpasswd
+	if [ "${target_root_pass_is_hash:-0}" = "1" ]; then
+		printf '%s:%s\n' "root" "${target_root_pass}" | arch-chroot /mnt chpasswd -e
+	else
+		printf '%s:%s\n' "root" "${target_root_pass}" | arch-chroot /mnt chpasswd
+	fi
 	arch-chroot /mnt id "${target_user}" &>/dev/null || \
 		arch-chroot /mnt useradd -m -G wheel,lp,sys,network,power,video,audio,storage,input -s /bin/bash "${target_user}"
-	echo "${target_user}:${target_user_pass}" | arch-chroot /mnt chpasswd
+	if [ "${target_user_pass_is_hash:-0}" = "1" ]; then
+		printf '%s:%s\n' "${target_user}" "${target_user_pass}" | arch-chroot /mnt chpasswd -e
+	else
+		printf '%s:%s\n' "${target_user}" "${target_user_pass}" | arch-chroot /mnt chpasswd
+	fi
 
 	mkdir -p /mnt/etc/sudoers.d
 	sed -i 's/^# %wheel ALL=(ALL:ALL) ALL/%wheel ALL=(ALL:ALL) ALL/' /mnt/etc/sudoers
@@ -730,9 +769,7 @@ EOF
 
 		arch-chroot /mnt pacman -S --needed --noconfirm extension-manager gnome-shell-extension-dash-to-dock 2>/dev/null || true
 		arch-chroot /mnt systemctl enable gdm.service 2>/dev/null || true
-		arch-chroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-
-		echo "Installation Flatpak : Ressources, Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent, LocalSend & adw-gtk3-dark..."
+		echo "Installation Flatpak (GNOME/GTK) : Ressources, Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent, LocalSend & adw-gtk3-dark..."
 		local gnome_flatpaks=(
 			net.nokyan.Resources
 			com.usebottles.Bottles
@@ -745,30 +782,7 @@ EOF
 			org.localsend.localsend_app
 			org.gtk.Gtk3theme.adw-gtk3-dark
 		)
-		if ! arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${gnome_flatpaks[@]}" 2>/dev/null; then
-			for fp_app in "${gnome_flatpaks[@]}"; do
-				arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
-			done
-		fi
-
-		# First-boot service to pull matching Flatpak NVIDIA/VAAPI GPU runtimes once the real GPU driver is active
-		mkdir -p /mnt/etc/systemd/system
-		cat << 'EOF' > /mnt/etc/systemd/system/archx-flatpak-gpu.service
-[Unit]
-Description=Install matching Flatpak NVIDIA and VA-API GPU runtimes on first boot
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists=!/var/lib/archx-flatpak-gpu-done
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/flatpak update --system --noninteractive -y
-ExecStartPost=/usr/bin/touch /var/lib/archx-flatpak-gpu-done
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		arch-chroot /mnt systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
+		install_flatpaks_and_gpu_service "/mnt" "${gnome_flatpaks[@]}"
 
 		mkdir -p /mnt/etc/dconf/db/gdm.d "/mnt/home/${target_user}/.config/autostart" /mnt/usr/local/bin
 		cat << 'EOF' > /mnt/etc/dconf/db/gdm.d/00-keyboard
@@ -881,8 +895,7 @@ When=PostTransaction
 Exec=/bin/sh -c 'if [ -f /usr/share/xsessions/cinnamon.desktop ] && ! grep -q "^Hidden=true" /usr/share/xsessions/cinnamon.desktop; then echo "Hidden=true" >> /usr/share/xsessions/cinnamon.desktop; fi'
 EOF
 
-		arch-chroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-		echo "Installation Flatpak (socle GTK) : Ressources, Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent, LocalSend & adw-gtk3-dark..."
+		echo "Installation Flatpak (Cinnamon/GTK) : Ressources, Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent, LocalSend & adw-gtk3-dark..."
 		local cinnamon_flatpaks=(
 			net.nokyan.Resources
 			com.usebottles.Bottles
@@ -895,29 +908,7 @@ EOF
 			org.localsend.localsend_app
 			org.gtk.Gtk3theme.adw-gtk3-dark
 		)
-		if ! arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${cinnamon_flatpaks[@]}" 2>/dev/null; then
-			for fp_app in "${cinnamon_flatpaks[@]}"; do
-				arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
-			done
-		fi
-
-		mkdir -p /mnt/etc/systemd/system
-		cat << 'EOF' > /mnt/etc/systemd/system/archx-flatpak-gpu.service
-[Unit]
-Description=Install matching Flatpak NVIDIA and VA-API GPU runtimes on first boot
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists=!/var/lib/archx-flatpak-gpu-done
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/flatpak update --system --noninteractive -y
-ExecStartPost=/usr/bin/touch /var/lib/archx-flatpak-gpu-done
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		arch-chroot /mnt systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
+		install_flatpaks_and_gpu_service "/mnt" "${cinnamon_flatpaks[@]}"
 
 		mkdir -p /mnt/etc/dconf/db/gdm.d "/mnt/home/${target_user}/.config/autostart" /mnt/usr/local/bin
 		cat << 'EOF' > /mnt/etc/dconf/db/gdm.d/00-keyboard
@@ -978,8 +969,7 @@ EOF
 			flatpak file-roller nm-connection-editor
 
 		arch-chroot /mnt systemctl enable cosmic-greeter.service cosmic-greeter-daemon.service 2>/dev/null || true
-		arch-chroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-		echo "Installation Flatpak (socle Plasma) : Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent & LocalSend..."
+		echo "Installation Flatpak (COSMIC) : Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent & LocalSend..."
 		local cosmic_flatpaks=(
 			com.usebottles.Bottles
 			com.github.tchx84.Flatseal
@@ -990,78 +980,32 @@ EOF
 			so.libdb.dissent
 			org.localsend.localsend_app
 		)
-		if ! arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${cosmic_flatpaks[@]}" 2>/dev/null; then
-			for fp_app in "${cosmic_flatpaks[@]}"; do
-				arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
-			done
-		fi
-		mkdir -p /mnt/etc/systemd/system
-		cat << 'EOF' > /mnt/etc/systemd/system/archx-flatpak-gpu.service
-[Unit]
-Description=Install matching Flatpak NVIDIA and VA-API GPU runtimes on first boot
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists=!/var/lib/archx-flatpak-gpu-done
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/flatpak update --system --noninteractive -y
-ExecStartPost=/usr/bin/touch /var/lib/archx-flatpak-gpu-done
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		arch-chroot /mnt systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
+		install_flatpaks_and_gpu_service "/mnt" "${cosmic_flatpaks[@]}"
 		configure_stellaris_session_and_autologin "cosmic" "${target_user}" "${target_autologin}" "${target_unlock_keyring}"
 		arch-chroot /mnt dconf update 2>/dev/null || true
 	else
-		echo ">>> [10/15] KDE Plasma 6 complet (BreezeDark), packs FR & apps..."
+		echo ">>> [10/15] KDE Plasma 6 complet (BreezeDark + plasma-login-manager), packs FR & apps..."
 		arch-chroot /mnt pacman -S --needed --noconfirm \
-			plasma-desktop plasma-workspace konsole dolphin ark spectacle \
+			plasma-desktop plasma-workspace plasma-login-manager plasma-systemmonitor konsole dolphin ark spectacle \
 			plasma-nm plasma-pa powerdevil kscreen breeze breeze-gtk \
 			kde-gtk-config kwalletmanager kwallet-pam kate okular gwenview \
 			kalk filelight partitionmanager bluedevil print-manager \
-			sddm sddm-kcm flatpak discover flatpak-kcm \
+			flatpak discover flatpak-kcm \
 			xdg-desktop-portal xdg-desktop-portal-kde xdg-desktop-portal-gtk
 
-		arch-chroot /mnt systemctl enable sddm.service 2>/dev/null || true
-		arch-chroot /mnt flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
-		echo "Installation Flatpak : Bottles, Flatseal, Flatsweep, SSH Pilot, DistroShelf, BoxBuddy, Dissent & LocalSend..."
+		arch-chroot /mnt systemctl enable plasmalogin.service 2>/dev/null || true
+		echo "Installation Flatpak (Plasma/Qt) : Bottles, Flatsweep, SSH Pilot, Kontainer, DistroShelf, BoxBuddy, Dissent & LocalSend (permissions via flatpak-kcm natif)..."
 		local plasma_flatpaks=(
 			com.usebottles.Bottles
-			com.github.tchx84.Flatseal
 			io.github.giantpinkrobots.flatsweep
 			io.github.mfat.sshpilot
+			io.github.DenysMb.Kontainer
 			com.ranfdev.DistroShelf
 			io.github.dvlv.boxbuddyrs
 			so.libdb.dissent
 			org.localsend.localsend_app
 		)
-		if ! arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${plasma_flatpaks[@]}" 2>/dev/null; then
-			for fp_app in "${plasma_flatpaks[@]}"; do
-				arch-chroot /mnt flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
-			done
-		fi
-		mkdir -p /mnt/etc/systemd/system
-		cat << 'EOF' > /mnt/etc/systemd/system/archx-flatpak-gpu.service
-[Unit]
-Description=Install matching Flatpak NVIDIA and VA-API GPU runtimes on first boot
-After=network-online.target
-Wants=network-online.target
-ConditionPathExists=!/var/lib/archx-flatpak-gpu-done
-
-[Service]
-Type=oneshot
-ExecStart=/usr/bin/flatpak update --system --noninteractive -y
-ExecStartPost=/usr/bin/touch /var/lib/archx-flatpak-gpu-done
-
-[Install]
-WantedBy=multi-user.target
-EOF
-		arch-chroot /mnt systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
-		if [ -f /mnt/usr/share/sddm/scripts/Xsetup ]; then
-			grep -q "setxkbmap" /mnt/usr/share/sddm/scripts/Xsetup || echo "setxkbmap fr 2>/dev/null || true" >> /mnt/usr/share/sddm/scripts/Xsetup
-		fi
+		install_flatpaks_and_gpu_service "/mnt" "${plasma_flatpaks[@]}"
 		configure_stellaris_session_and_autologin "plasma" "${target_user}" "${target_autologin}" "${target_unlock_keyring}"
 		arch-chroot /mnt dconf update 2>/dev/null || true
 	fi
@@ -1195,9 +1139,11 @@ EOF
 	arch-chroot /mnt pacman -S --needed --noconfirm ananicy-cpp 2>/dev/null || true
 	arch-chroot /mnt systemctl enable ananicy-cpp.service 2>/dev/null || true
 
-	if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ]; then
-		arch-chroot /mnt pacman -S --needed --noconfirm snapper snap-pac btrfs-assistant 2>/dev/null || true
-		arch-chroot /mnt systemctl enable snapper-timeline.timer snapper-cleanup.timer 2>/dev/null || true
+	# Only configure Snapper when Btrfs @snapshots is enabled, Lab nodatacow/nodatasum is OFF, and bootloader supports bootable snapshots (GRUB/Limine)
+	if [ "${btrfs_root_subvols:-0}" = "1" ] && [ "${btrfs_has_snapshots:-0}" = "1" ] && \
+	   [[ "${btrfs_opts:-}" != *"nodatacow"* ]] && [[ "${btrfs_opts:-}" != *"nodatasum"* ]] && \
+	   { [ "${target_bootloader}" = "grub" ] || [ "${target_bootloader}" = "limine" ]; }; then
+		configure_snapper_root "/mnt"
 	fi
 
 	apply_adios_ioscheduler "/mnt"

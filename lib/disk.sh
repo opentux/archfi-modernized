@@ -27,7 +27,7 @@ choose_btrfs_mount_opts(){
 diskpartmenu(){
 	local nextitem="${1:-.}"
 	local options=()
-	options+=("${txtautoparts}" "ESP 2 Go + swap opt. + / (+ /home opt.)")
+	options+=("${txtautoparts}" "${txtautopartsdesc}")
 	options+=("${txteditparts} (cgdisk)" "GPT")
 	options+=("${txteditparts} (cfdisk)" "GPT")
 
@@ -161,7 +161,7 @@ selectparts(){
 
 	if [ "${#options[@]}" -eq 0 ]; then
 		dialog --backtitle "${apptitle}" --title "${txtselectpartsmenu}" \
-			--msgbox "Aucune partition disponible sur les disques cibles.\n\nVeuillez d'abord partitionner votre disque depuis le menu « ${txtdiskpartmenu} »." 0 0
+			--msgbox "${txtnopartsavail}" 0 0
 		return 1
 	fi
 
@@ -172,8 +172,8 @@ selectparts(){
 		return 1
 	fi
 
-	swapdev=$(dialog --backtitle "${apptitle}" --title "${txtselectpartsmenu}" --default-item "${swapdev:-none}" --menu "${txtselectdevice//%1/swap (optionnel - ZRAM recommandé)}" 0 0 0 \
-		"none" "Aucun swap disque (ZRAM)" \
+	swapdev=$(dialog --backtitle "${apptitle}" --title "${txtselectpartsmenu}" --default-item "${swapdev:-none}" --menu "${txtselectdevice//%1/swap (${txtoptional} - ZRAM)}" 0 0 0 \
+		"none" "${txtswapnone}" \
 		"${options[@]}" \
 		3>&1 1>&2 2>&3)
 	if [ "$?" != "0" ]; then
@@ -189,8 +189,8 @@ selectparts(){
 	fi
 	realrootdev="${rootdev}"
 
-	homedev=$(dialog --backtitle "${apptitle}" --title "${txtselectpartsmenu}" --default-item "${homedev:-none}" --menu "${txtselectdevice//%1/home (/home - optionnel)}" 0 0 0 \
-		"none" "Inclus dans / (ou sous-volume @home)" \
+	homedev=$(dialog --backtitle "${apptitle}" --title "${txtselectpartsmenu}" --default-item "${homedev:-none}" --menu "${txtselectdevice//%1/home (/home - ${txtoptional})}" 0 0 0 \
+		"none" "${txthomeincluded}" \
 		"${options[@]}" \
 		3>&1 1>&2 2>&3)
 	if [ "$?" != "0" ]; then
@@ -215,7 +215,7 @@ mountmenu(){
 	local on_mount_callback="${1:-}"
 	local nextitem="${2:-.}"
 	local options=()
-	options+=("${txtformatdevices}" "Formater / conserver EFI ou /home & options Btrfs")
+	options+=("${txtformatdevices}" "${txtformatdevicesdesc}")
 	options+=("${txtmount}" "${txtmountdesc}")
 
 	local sel
@@ -332,16 +332,19 @@ formatdevice(){
 			choose_btrfs_mount_opts
 			if [ "${1}" = "root" ]; then
 				local options_btrfs=()
-				if [[ "${btrfs_opts}" == *"nodatacow"* ]]; then
+				local btrfs_prompt="${txtbtrfsconfirm//%1/${2}}"
+				if [[ "${btrfs_opts}" == *"nodatacow"* ]] || [[ "${btrfs_opts}" == *"nodatasum"* ]]; then
+					# Lab mode (nodatacow/nodatasum): do not offer snapshots layout
 					options_btrfs+=("subvolumes_nosnap" "${txtbtrfssubvolsnosnap}")
-					options_btrfs+=("subvolumes" "${txtbtrfssubvols}")
+					options_btrfs+=("simple" "${txtbtrfssimple}")
+					btrfs_prompt="${txtbtrfsconfirmnosnap//%1/${2}}"
 				else
 					options_btrfs+=("subvolumes" "${txtbtrfssubvols}")
 					options_btrfs+=("subvolumes_nosnap" "${txtbtrfssubvolsnosnap}")
+					options_btrfs+=("simple" "${txtbtrfssimple}")
 				fi
-				options_btrfs+=("simple" "${txtbtrfssimple}")
 				local btrfs_choice
-				btrfs_choice=$(dialog --backtitle "${apptitle}" --title "${txtbtrfslayout}" --menu "${txtbtrfsconfirm//%1/${2}}" 0 0 0 \
+				btrfs_choice=$(dialog --backtitle "${apptitle}" --title "${txtbtrfslayout}" --menu "${btrfs_prompt}" 0 0 0 \
 					"${options_btrfs[@]}" \
 					3>&1 1>&2 2>&3)
 				if [ "${btrfs_choice}" = "subvolumes" ]; then

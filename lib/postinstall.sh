@@ -176,14 +176,8 @@ post_menu_de(){
 
 		case "${sel}" in
 			"plasma")
-				local dm_sel
-				dm_sel=$(dialog --backtitle "${apptitle}" --title "${txtdmtitle}" --menu "${txtdmdesc}" 0 0 0 \
-					"sddm" "${txtdmsddm}" \
-					"plasmalogin" "${txtdmplasmalogin}" \
-					3>&1 1>&2 2>&3)
-				clear
 				pacman -S --needed --noconfirm \
-					plasma-desktop plasma-workspace konsole dolphin ark spectacle \
+					plasma-desktop plasma-workspace plasma-login-manager plasma-systemmonitor konsole dolphin ark spectacle \
 					plasma-nm plasma-pa powerdevil kscreen breeze breeze-gtk kde-gtk-config \
 					kwalletmanager kwallet-pam kate okular gwenview kalk filelight partitionmanager \
 					bluedevil print-manager xdg-desktop-portal xdg-desktop-portal-kde xdg-desktop-portal-gtk
@@ -218,15 +212,8 @@ EOF
 					fi
 				done
 
-				if [ "${dm_sel}" = "plasmalogin" ]; then
-					pacman -S --needed --noconfirm plasma-login-manager
-					systemctl disable sddm.service 2>/dev/null || true
-					systemctl enable plasmalogin.service 2>/dev/null || true
-				else
-					pacman -S --needed --noconfirm sddm sddm-kcm
-					systemctl disable plasmalogin.service 2>/dev/null || true
-					systemctl enable sddm.service 2>/dev/null || true
-				fi
+				systemctl disable sddm.service 2>/dev/null || true
+				systemctl enable plasmalogin.service 2>/dev/null || true
 			;;
 			"gnome")
 				pacman -S --needed --noconfirm \
@@ -461,9 +448,7 @@ post_menu_services(){
 					configure_firewall_ufw ""
 				;;
 				"snapper")
-					pacman -S --needed --noconfirm snapper snap-pac btrfs-assistant 2>/dev/null || \
-					pacman -S --needed --noconfirm snapper snap-pac 2>/dev/null || true
-					systemctl enable snapper-timeline.timer snapper-cleanup.timer 2>/dev/null || true
+					configure_snapper_root ""
 				;;
 			esac
 		done
@@ -763,6 +748,7 @@ post_menu_apps(){
 	options+=("flatpak:com.github.tchx84.Flatseal" "Flatpak : Flatseal (Permissions Flatpak)" off)
 	options+=("flatpak:io.github.giantpinkrobots.flatsweep" "Flatpak : Flatsweep (Nettoyage résidus Flatpak)" off)
 	options+=("flatpak:io.github.mfat.sshpilot" "Flatpak : SSH Pilot (Client SSH graphique)" off)
+	options+=("flatpak:io.github.DenysMb.Kontainer" "Flatpak : Kontainer (GUI Distrobox Qt/KDE)" off)
 	options+=("flatpak:com.ranfdev.DistroShelf" "Flatpak : DistroShelf (GUI Distrobox)" off)
 	options+=("flatpak:io.github.dvlv.boxbuddyrs" "Flatpak : BoxBuddy (GUI Distrobox)" off)
 	options+=("flatpak:so.libdb.dissent" "Flatpak : Dissent (Client Discord GTK4)" off)
@@ -820,6 +806,14 @@ post_menu_aur(){
 	fi
 }
 
+post_menu_secureboot(){
+	if dialog --backtitle "${apptitle}" --title "${txtsecureboottitle}" --defaultno --yesno "${txtsecurebootdesc}" 0 0; then
+		clear
+		configure_secure_boot_sbctl
+		pressanykey
+	fi
+}
+
 menu_postinstall(){
 	local default_item="1"
 	while true; do
@@ -837,8 +831,9 @@ menu_postinstall(){
 		options+=("11" "${txtvirtmenu}")
 		options+=("12" "${txtappsmenu}")
 		options+=("13" "${txtaurmenu}")
-		options+=("14" "${txtdiagmenu}")
-		options+=("15" "${txtreboot}")
+		options+=("14" "${txtsecurebootmenu}")
+		options+=("15" "${txtdiagmenu}")
+		options+=("16" "${txtreboot}")
 
 		local sel
 		sel=$(dialog --backtitle "${apptitle}" --title "${txtpostmainmenu}" \
@@ -864,13 +859,14 @@ menu_postinstall(){
 			"11") post_menu_virt; default_item="12" ;;
 			"12") post_menu_apps; default_item="13" ;;
 			"13") post_menu_aur; default_item="14" ;;
-			"14")
+			"14") post_menu_secureboot; default_item="15" ;;
+			"15")
 				clear
 				run_archx_diagnostics
 				pressanykey
-				default_item="15"
+				default_item="16"
 			;;
-			"15")
+			"16")
 				if dialog --backtitle "${apptitle}" --title "${txtreboot}" --yesno "${txtreboot} ?" 0 0; then
 					rm -f /etc/sudoers.d/99-archx-temp 2>/dev/null || true
 					clear

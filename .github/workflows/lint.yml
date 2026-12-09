@@ -1,0 +1,38 @@
+name: Shell Lint & Syntax Check
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  lint:
+    name: Bash syntax, LF line endings & ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Unix LF line endings on scripts
+        run: |
+          status=0
+          for f in archx build-iso.sh archx-preset.conf.example lib/*.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "::error file=$f::CRLF line endings detected (expected Unix LF)"
+              status=1
+            else
+              echo "[OK] LF: $f"
+            fi
+          done
+          exit "$status"
+
+      - name: Check Bash syntax (bash -n)
+        run: |
+          for f in archx build-iso.sh lib/*.sh; do
+            bash -n "$f"
+            echo "[OK] bash -n: $f"
+          done
+
+      - name: Run ShellCheck (errors)
+        run: |
+          shellcheck -x -S error archx build-iso.sh lib/*.sh

@@ -1,0 +1,104 @@
+name: Arch & CachyOS Package Availability Check
+
+on:
+  schedule:
+    # Run every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+jobs:
+  check-packages:
+    name: Audit Arch/CachyOS packages referenced in archx
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable multilib & CachyOS repositories
+        run: |
+          sed -i '/^#\[multilib\]/{s/^#//;n;s/^#//}' /etc/pacman.conf
+          sed -i 's/^#*Architecture\s*=.*/Architecture = auto x86_64 x86_64_v3/' /etc/pacman.conf
+          cat << 'EOF' > /etc/pacman.d/cachyos-mirrorlist
+          Server = https://mirror.cachyos.org/repo/x86_64/$repo
+          Server = https://cdn77.cachyos.org/repo/x86_64/$repo
+          EOF
+          cat << 'EOF' > /etc/pacman.d/cachyos-v3-mirrorlist
+          Server = https://mirror.cachyos.org/repo/x86_64_v3/$repo
+          Server = https://cdn77.cachyos.org/repo/x86_64_v3/$repo
+          EOF
+          cat << 'EOF' > /tmp/cachyos.conf
+          [cachyos-v3]
+          SigLevel = Optional TrustAll
+          Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+          [cachyos-core-v3]
+          SigLevel = Optional TrustAll
+          Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+          [cachyos-extra-v3]
+          SigLevel = Optional TrustAll
+          Include = /etc/pacman.d/cachyos-v3-mirrorlist
+
+          [cachyos]
+          SigLevel = Optional TrustAll
+          Include = /etc/pacman.d/cachyos-mirrorlist
+
+          EOF
+          sed -i '/^\[core\]/e cat /tmp/cachyos.conf' /etc/pacman.conf
+          pacman -Sy --noconfirm
+
+      - name: Verify core Arch & CachyOS packages exist in synced repos
+        run: |
+          pkgs=(
+            # Base & Kernel
+            base base-devel linux linux-lts linux-zen linux-hardened
+            linux-cachyos linux-cachyos-headers linux-cachyos-nvidia-open
+            cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist cachyos-v4-mirrorlist cachyos-settings
+            dkms linux-firmware intel-ucode amd-ucode zram-generator plymouth lz4
+            btrfs-progs dosfstools xfsprogs f2fs-tools efibootmgr grub os-prober refind limine sbctl
+            networkmanager iwd wireless-regdb dnsmasq ufw earlyoom snapper snap-pac
+            # GPU
+            mesa lib32-mesa intel-media-driver libva-intel-driver libva-utils vdpauinfo
+            vulkan-intel lib32-vulkan-intel intel-compute-runtime vpl-gpu-rt
+            vulkan-radeon lib32-vulkan-radeon nvidia-open nvidia-open-dkms
+            nvidia-utils lib32-nvidia-utils nvidia-settings nvidia-prime libva-nvidia-driver opencl-nvidia cuda
+            # Audio & Fonts
+            pipewire pipewire-audio pipewire-pulse pipewire-alsa pipewire-jack lib32-pipewire wireplumber pavucontrol
+            ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-pipewire gst-plugin-va
+            ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji noto-fonts-extra
+            ttf-ubuntu-font-family ttf-fira-code ttf-jetbrains-mono ttf-roboto adwaita-fonts cantarell-fonts gnu-free-fonts
+            # Desktops
+            plasma-desktop plasma-workspace plasma-login-manager plasma-systemmonitor konsole dolphin ark spectacle
+            plasma-nm plasma-pa powerdevil kscreen breeze breeze-gtk kde-gtk-config kwalletmanager kwallet-pam
+            discover flatpak-kcm
+            gnome-shell gnome-session gnome-control-center gnome-settings-daemon nautilus gnome-terminal gnome-console
+            gnome-tweaks gnome-text-editor loupe papers file-roller gnome-calculator gnome-system-monitor
+            gnome-disk-utility gnome-keyring gnome-backgrounds nm-connection-editor gdm gnome-software flatpak
+            adw-gtk-theme gnome-shell-extension-appindicator
+            cinnamon cinnamon-translations nemo xed xreader xviewer xorg-xwayland papirus-icon-theme xdg-desktop-portal-xapp
+            cosmic-session cosmic-comp cosmic-greeter cosmic-panel cosmic-settings cosmic-terminal cosmic-files xdg-desktop-portal-cosmic
+            hyprland waybar kitty rofi dunst xdg-desktop-portal-hyprland polkit-kde-agent
+            # Virtualization & Containers
+            qemu-full libvirt virt-manager virt-viewer edk2-ovmf vde2 openbsd-netcat dmidecode swtpm iptables nftables
+            podman podman-compose buildah skopeo toolbox distrobox slirp4netns fuse-overlayfs netavark aardvark-dns nvidia-container-toolkit
+            cockpit cockpit-machines cockpit-podman cockpit-storaged
+            # CachyOS Tools & Gaming
+            ananicy-cpp cachyos-ananicy-rules cachyos-rate-mirrors scx-scheds scx-tools scx-manager
+            cachyos-gaming-meta cachyos-gaming-applications wine-cachyos proton-cachyos-slr umu-launcher
+            steam lutris gamescope gamemode lib32-gamemode mangohud lib32-mangohud goverlay
+          )
+          missing=()
+          for p in "${pkgs[@]}"; do
+            if ! pacman -Si "$p" &>/dev/null; then
+              echo "::warning::Package not found in synced repos: $p"
+              missing+=("$p")
+            fi
+          done
+          echo "Checked ${#pkgs[@]} packages — missing: ${#missing[@]}"
+          if [ "${#missing[@]}" -gt 0 ]; then
+            printf 'Missing packages:\n'
+            printf '  - %s\n' "${missing[@]}"
+            exit 1
+          fi

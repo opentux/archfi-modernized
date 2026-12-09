@@ -275,10 +275,10 @@ EOF
 
 menu_bootloaders_uefi(){
 	local options=()
-	options+=("grub" "GRUB EFI (os-prober Dual-Boot + grub-btrfs si snapshots)")
-	options+=("refind" "rEFInd EFI (Thème OLED custom + détection multi-OS)")
-	options+=("limine" "Limine EFI (Bootloader moderne CachyOS + snapshots)")
-	options+=("systemd-boot" "systemd-boot EFI (Léger & rapide)")
+	options+=("grub" "${txtgrubdesc}")
+	options+=("refind" "${txtrefinddesc}")
+	options+=("limine" "${txtliminedesc}")
+	options+=("systemd-boot" "${txtsystemdbootdesc}")
 
 	local sel
 	sel=$(dialog --backtitle "${apptitle}" --title "${txtbootloadermenu}" --cancel-button "${txtback}" --menu "" 0 0 0 \
@@ -286,8 +286,8 @@ menu_bootloaders_uefi(){
 		3>&1 1>&2 2>&3)
 	if [ "$?" = "0" ]; then
 		local chosen_kparams=""
-		if dialog --backtitle "${apptitle}" --title "Optimisations Noyau (Perf / Lab / Silent Boot)" \
-			--yesno "Appliquer les paramètres noyau avancés (Silent Boot, nowatchdog, zswap=0, mitigations=off, ibt=off, split_lock_detect=off, rcu_lazy, pcie_aspm=off, nvme APST off, NVIDIA DPM=0) et désactiver IPv6 sur le réseau (via sysctl, loopback ::1 préservé) ?" 0 0; then
+		if dialog --backtitle "${apptitle}" --title "${txtkparamstitle}" \
+			--yesno "${txtkparamsdesc}" 0 0; then
 			chosen_kparams="${ARCHX_PERF_KPARAMS}"
 			configure_disable_ipv6_sysctl "/mnt"
 		fi

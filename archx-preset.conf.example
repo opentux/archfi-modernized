@@ -1,12 +1,12 @@
 # ==============================================================================
-# archx-preset.conf — Example Preset Profile (TUXEDO Stellaris / Lab)
+# archx-preset.conf — Example Preset Profile (Workstation / Laptop / Lab)
 # ==============================================================================
 # Usage modes (all personal .conf files are ignored by Git):
 #   1. Single profile: copy this file to './archx-preset.conf' before ./build-iso.sh
 #      -> automatically baked into /root/archx-preset.conf inside the Live ISO.
-#   2. Multi-machine (e.g. 3 TUXEDO Stellaris laptops): create a './presets/' directory
-#      and drop one .conf file per machine (e.g. presets/stellaris-275hx.conf,
-#      presets/stellaris-14900hx.conf, presets/stellaris-11gen.conf) before ./build-iso.sh
+#   2. Multi-machine: create a './presets/' directory and drop one .conf file
+#      per machine (e.g. presets/laptop-01.conf, presets/workstation.conf,
+#      presets/lab-pc.conf) before ./build-iso.sh
 #      -> baked into /root/presets/ and offered in a quick selection menu!
 #   3. Or pass explicitly: archx --stellaris-gnome --preset /path/to/my-preset.conf
 #
@@ -14,17 +14,17 @@
 # to prevent accidental data loss.
 # ==============================================================================
 
-# Machine hostname (e.g. stellaris16, stellaris17, stellaris14)
-PRESET_HOSTNAME="stellaris16"
+# Machine hostname (e.g. workstation, laptop01, lab-pc)
+PRESET_HOSTNAME="workstation"
 
 # Primary user account (lowercase)
-PRESET_USER="opentux"
+PRESET_USER="archuser"
 
 # Enable passwordless sudo (1 = Yes, 0 = No)
 PRESET_USER_NOPASSWD="1"
 
 # Automatically log into the default user session at boot
-# (Auto-login on GNOME/GDM, Plasma/SDDM, Cinnamon Wayland/GDM, COSMIC/cosmic-greeter)
+# (Auto-login on GNOME/GDM, Plasma/plasma-login-manager, Cinnamon Wayland/GDM, COSMIC/cosmic-greeter)
 # 1 = Enabled (auto-login), 0 = Disabled (standard login screen)
 PRESET_AUTOLOGIN="0"
 
@@ -35,12 +35,19 @@ PRESET_AUTOLOGIN="0"
 PRESET_UNLOCK_KEYRING="0"
 
 # Default UEFI bootloader: refind | grub | limine | systemd-boot
+# Note: Bootable Btrfs snapshots are only supported with grub or limine.
 PRESET_BOOTLOADER="refind"
 
 # Optional: if "1", skips the hostname / user / sudo / autologin / bootloader prompts
-# and only asks for passwords (unless PRESET_USER_PASS is also set)
+# and only asks for passwords (unless a password/hash variable is also set)
 PRESET_SKIP_PROMPTS="0"
 
-# Optional (uncomment only on private, unshared media!)
+# Optional (RECOMMENDED over plaintext): SHA-512 hashed passwords (applied via chpasswd -e)
+# Generate on Linux/WSL with: mkpasswd -m sha-512   OR   openssl passwd -6
+# Always enclose the hash in SINGLE quotes so '$' characters are not expanded by Bash!
+# PRESET_USER_PASS_HASH='$6$rounds=5000$exampleSalt$exampleHashValue...'
+# PRESET_ROOT_PASS_HASH='$6$rounds=5000$exampleSalt$exampleHashValue...'
+
+# Legacy plaintext fallback (uncomment only on private, unshared media!)
 # PRESET_USER_PASS=""
 # PRESET_ROOT_PASS=""

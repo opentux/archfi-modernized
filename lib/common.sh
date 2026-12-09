@@ -166,13 +166,13 @@ selectdisk_efi(){
 
 	if [ "${#options[@]}" -eq 0 ]; then
 		dialog --backtitle "${apptitle}" --title "${title}" \
-			--msgbox "Aucun disque cible disponible (la clé USB Live est automatiquement exclue)." 0 0
+			--msgbox "${txtnodiskavail:-No target disk available (Live USB is automatically excluded).}" 0 0
 		return 1
 	fi
 
 	local result
 	result=$(dialog --backtitle "${apptitle}" --title "${title}" \
-		--menu "Choisissez le disque cible (clé USB Live exclue par sécurité) :" 0 0 0 \
+		--menu "${txtselectdiskprompt:-Choose target disk (Live USB excluded for safety):}" 0 0 0 \
 		"${options[@]}" 3>&1 1>&2 2>&3)
 	if [ "$?" != "0" ] || [ -z "${result}" ]; then
 		return 1
@@ -435,7 +435,7 @@ configure_earlyoom(){
 	fi
 	mkdir -p "${target_root}/etc/default"
 	cat << 'EOF' > "${target_root}/etc/default/earlyoom"
-EARLYOOM_ARGS="-r 60 -m 5 -s 10 --avoid '(^|/)(systemd|sshd|gdm|sddm|cosmic-comp|gnome-shell|kwin_wayland|cinnamon|libvirtd|qemu-system-)'"
+EARLYOOM_ARGS="-r 60 -m 5 -s 10 --avoid '(^|/)(systemd|sshd|gdm|plasmalogin|plasma-login-manager|cosmic-comp|gnome-shell|kwin_wayland|cinnamon|libvirtd|qemu-system-)'"
 EOF
 	if [ -n "${target_root}" ]; then
 		arch-chroot "${target_root}" systemctl enable earlyoom.service 2>/dev/null || true
@@ -1100,14 +1100,268 @@ EOF
 sources=[('xkb', '${xkb}')]
 mru-sources=[('xkb', '${xkb}')]
 EOF
-	if [ -f "${target_root}/usr/share/sddm/scripts/Xsetup" ]; then
-		grep -q "setxkbmap" "${target_root}/usr/share/sddm/scripts/Xsetup" || echo "setxkbmap ${xkb} 2>/dev/null || true" >> "${target_root}/usr/share/sddm/scripts/Xsetup"
-	fi
 	if [ -n "${target_root}" ]; then
 		arch-chroot "${target_root}" dconf update 2>/dev/null || true
 	else
 		dconf update 2>/dev/null || true
 	fi
+}
+
+# ------------------------------------------------------------------------------
+# Live / Installed Self-Update from GitHub (preserves user presets)
+# ------------------------------------------------------------------------------
+self_update_archx(){
+	local repo_url="https://github.com/opentux/archfi-modernized/archive/refs/heads/master.tar.gz"
+	local tmp_dir="/tmp/archx-update"
+	echo "=== Mise à jour d'archx depuis GitHub (master) ==="
+	rm -rf "${tmp_dir}"
+	mkdir -p "${tmp_dir}"
+
+	if ! curl -fsSL "${repo_url}" -o "${tmp_dir}/master.tar.gz"; then
+		echo "ERREUR : Échec du téléchargement depuis GitHub (vérifiez votre connexion Internet)."
+		rm -rf "${tmp_dir}"
+		return 1
+	fi
+
+	tar -xzf "${tmp_dir}/master.tar.gz" -C "${tmp_dir}" || {
+		echo "ERREUR : Échec de l'extraction de l'archive."
+		rm -rf "${tmp_dir}"
+		return 1
+	}
+
+	local src_dir="${tmp_dir}/archfi-modernized-master"
+	if [ ! -f "${src_dir}/archx" ] || [ ! -d "${src_dir}/lib" ]; then
+		echo "ERREUR : Structure d'archive archx invalide."
+		rm -rf "${tmp_dir}"
+		return 1
+	fi
+
+	# Validate Bash syntax before replacing any live files
+	for s in "${src_dir}/archx" "${src_dir}/lib/"*.sh; do
+		if ! bash -n "${s}"; then
+			echo "ERREUR : Échec de validation syntaxique sur $(basename "${s}") — mise à jour annulée."
+			rm -rf "${tmp_dir}"
+			return 1
+		fi
+	done
+
+	sed -i 's/\r$//' "${src_dir}/archx" "${src_dir}/lib/"*.sh
+	chmod 755 "${src_dir}/archx" "${src_dir}/lib/"*.sh
+
+	# Update installed global paths and/or current script directory
+	if [ -f "/usr/local/bin/archx" ] || [ "${scriptdir}" = "/usr/local/bin" ]; then
+		install -Dm755 "${src_dir}/archx" /usr/local/bin/archx
+		mkdir -p /usr/local/lib/archx
+		cp -rf "${src_dir}/lib/"* /usr/local/lib/archx/
+		chmod 755 /usr/local/lib/archx/*.sh
+		if [ -d "${src_dir}/assets" ]; then
+			mkdir -p /usr/local/share/archx/assets
+			cp -rf "${src_dir}/assets/"* /usr/local/share/archx/assets/
+		fi
+	fi
+	if [ "${scriptdir}" != "/usr/local/bin" ] && [ -w "${scriptdir}/archx" ]; then
+		cp -f "${src_dir}/archx" "${scriptdir}/archx"
+		chmod 755 "${scriptdir}/archx"
+		mkdir -p "${scriptdir}/lib"
+		cp -rf "${src_dir}/lib/"* "${scriptdir}/lib/"
+		chmod 755 "${scriptdir}/lib/"*.sh
+		if [ -d "${src_dir}/assets" ]; then
+			mkdir -p "${scriptdir}/assets"
+			cp -rf "${src_dir}/assets/"* "${scriptdir}/assets/"
+		fi
+	fi
+
+	rm -rf "${tmp_dir}"
+	echo "archx mis à jour avec succès depuis GitHub !"
+	return 0
+}
+
+# ------------------------------------------------------------------------------
+# Shared Flatpak Installer + First-Boot GPU Runtime Sync Service
+# ------------------------------------------------------------------------------
+install_flatpaks_and_gpu_service(){
+	local target_root="${1}"
+	shift
+	local apps=("$@")
+	[ "${#apps[@]}" -eq 0 ] && return 0
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+		if ! arch-chroot "${target_root}" flatpak install --system --noninteractive -y flathub "${apps[@]}" 2>/dev/null; then
+			for fp_app in "${apps[@]}"; do
+				arch-chroot "${target_root}" flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
+			done
+		fi
+	else
+		flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo 2>/dev/null || true
+		if ! flatpak install --system --noninteractive -y flathub "${apps[@]}" 2>/dev/null; then
+			for fp_app in "${apps[@]}"; do
+				flatpak install --system --noninteractive -y flathub "${fp_app}" 2>/dev/null || true
+			done
+		fi
+	fi
+
+	# First-boot service to pull matching Flatpak NVIDIA/VA-API GPU runtimes once the real GPU driver is active
+	mkdir -p "${target_root}/etc/systemd/system"
+	cat << 'EOF' > "${target_root}/etc/systemd/system/archx-flatpak-gpu.service"
+[Unit]
+Description=Install matching Flatpak NVIDIA and VA-API GPU runtimes on first boot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/archx-flatpak-gpu-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flatpak update --system --noninteractive -y
+ExecStartPost=/usr/bin/touch /var/lib/archx-flatpak-gpu-done
+
+[Install]
+WantedBy=multi-user.target
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
+	else
+		systemctl enable archx-flatpak-gpu.service 2>/dev/null || true
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# Optional Btrfs Snapper Setup (strictly skipped on non-Btrfs or nodatacow/nodatasum)
+# ------------------------------------------------------------------------------
+configure_snapper_root(){
+	local target_root="${1:-}"
+	local fstab="${target_root}/etc/fstab"
+	local root_fs=""
+
+	if [ -n "${target_root}" ]; then
+		root_fs=$(findmnt -n -o FSTYPE "${target_root}" 2>/dev/null || true)
+	else
+		root_fs=$(findmnt -n -o FSTYPE / 2>/dev/null || true)
+	fi
+
+	if [ "${root_fs}" != "btrfs" ]; then
+		echo "Snapper ignoré : la partition racine n'est pas en Btrfs (${root_fs:-inconnu})."
+		return 0
+	fi
+	if [[ "${btrfs_opts:-}" == *"nodatacow"* ]] || [[ "${btrfs_opts:-}" == *"nodatasum"* ]] || \
+	   grep -Eq '[[:space:]]/[[:space:]]+btrfs[[:space:]]+.*(nodatacow|nodatasum)' "${fstab}" 2>/dev/null; then
+		echo "Snapper ignoré : mode Lab nodatacow/nodatasum actif sur la racine Btrfs."
+		return 0
+	fi
+
+	echo "Installation et configuration de Snapper + snap-pac (rétention optimisée)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm snapper snap-pac btrfs-assistant 2>/dev/null || \
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm snapper snap-pac 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm snapper snap-pac btrfs-assistant 2>/dev/null || \
+		pacman -S --needed --noconfirm snapper snap-pac 2>/dev/null || true
+	fi
+
+	# Helper script to initialize Snapper root config cleanly once D-Bus is running
+	mkdir -p "${target_root}/usr/local/bin" "${target_root}/etc/systemd/system"
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-snapper-init"
+#!/bin/bash
+set -e
+[ -f /etc/snapper/configs/root ] && { touch /var/lib/archx-snapper-done; exit 0; }
+if findmnt -n /.snapshots >/dev/null 2>&1; then
+	umount /.snapshots
+	rmdir /.snapshots 2>/dev/null || true
+fi
+snapper -c root create-config /
+btrfs subvolume delete /.snapshots 2>/dev/null || rm -rf /.snapshots
+mkdir -p /.snapshots
+mount -a 2>/dev/null || true
+chmod 750 /.snapshots
+sed -i \
+	-e 's/^TIMELINE_LIMIT_HOURLY=.*/TIMELINE_LIMIT_HOURLY="5"/' \
+	-e 's/^TIMELINE_LIMIT_DAILY=.*/TIMELINE_LIMIT_DAILY="5"/' \
+	-e 's/^TIMELINE_LIMIT_WEEKLY=.*/TIMELINE_LIMIT_WEEKLY="2"/' \
+	-e 's/^TIMELINE_LIMIT_MONTHLY=.*/TIMELINE_LIMIT_MONTHLY="1"/' \
+	-e 's/^TIMELINE_LIMIT_YEARLY=.*/TIMELINE_LIMIT_YEARLY="0"/' \
+	-e 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="15"/' \
+	-e 's/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="10"/' \
+	/etc/snapper/configs/root
+systemctl enable --now snapper-timeline.timer snapper-cleanup.timer 2>/dev/null || true
+touch /var/lib/archx-snapper-done
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-snapper-init"
+
+	cat << 'EOF' > "${target_root}/etc/systemd/system/archx-snapper-setup.service"
+[Unit]
+Description=Initialize Btrfs Snapper root configuration on first boot
+After=local-fs.target dbus.service
+ConditionPathExists=!/var/lib/archx-snapper-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/archx-snapper-init
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable archx-snapper-setup.service snapper-timeline.timer snapper-cleanup.timer 2>/dev/null || true
+	else
+		if [ ! -f /etc/snapper/configs/root ]; then
+			/usr/local/bin/archx-snapper-init || true
+		fi
+		systemctl enable --now snapper-timeline.timer snapper-cleanup.timer 2>/dev/null || true
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# Optional UEFI Secure Boot Setup with sbctl (Custom keys + Microsoft certs)
+# ------------------------------------------------------------------------------
+configure_secure_boot_sbctl(){
+	echo "=== Configuration Secure Boot UEFI (sbctl) ==="
+	pacman -S --needed --noconfirm sbctl || return 1
+
+	echo ""
+	sbctl status || true
+	echo ""
+
+	if ! sbctl status 2>/dev/null | grep -qiE "Setup Mode:.*Enabled"; then
+		echo "ATTENTION : Le firmware UEFI n'est PAS en 'Setup Mode'."
+		echo "Pour enrôler vos propres clés Secure Boot :"
+		echo "  1. Redémarrez dans le BIOS/UEFI -> section Security / Secure Boot."
+		echo "  2. Effacez les clés d'usine ('Clear Secure Boot Keys' / 'Reset to Setup Mode')."
+		echo "  3. Redémarrez sur Arch Linux et relancez ce menu (sudo archx --post)."
+		return 1
+	fi
+
+	echo "Création des clés Secure Boot personnalisées..."
+	sbctl create-keys || true
+
+	echo "Enrôlement des clés (+ certificats Microsoft pour compatibilité GPU Option ROM & Windows)..."
+	sbctl enroll-keys --microsoft || {
+		echo "ERREUR : Échec de l'enrôlement des clés sbctl."
+		return 1
+	}
+
+	echo "Signature des bootloaders UEFI et noyaux Linux présents dans /boot..."
+	local sign_targets=(
+		/boot/EFI/refind/refind_x64.efi
+		/boot/EFI/systemd/systemd-bootx64.efi
+		/boot/EFI/BOOT/BOOTX64.EFI
+		/boot/EFI/limine/BOOTX64.EFI
+		/boot/EFI/GRUB/grubx64.efi
+	)
+	for bin in "${sign_targets[@]}" /boot/EFI/refind/drivers_x64/*.efi /boot/vmlinuz-*; do
+		if [ -f "${bin}" ]; then
+			echo "  -> sbctl sign -s ${bin}"
+			sbctl sign -s "${bin}" || true
+		fi
+	done
+
+	echo ""
+	echo "Vérification finale (sbctl verify) :"
+	sbctl verify || true
+	echo ""
+	echo "Note : Le hook Pacman natif de sbctl re-signera automatiquement vos noyaux et bootloaders lors des mises à jour."
+	echo "Vous pouvez maintenant réactiver Secure Boot dans votre firmware UEFI au prochain redémarrage."
+	return 0
 }
 
 # ------------------------------------------------------------------------------
@@ -1593,11 +1847,41 @@ run_archx_diagnostics(){
 		printf " %b Pare-feu UFW : inactif ou non installé\n" "${c_warn}"
 	fi
 
-	# 10. Flatpaks & rEFInd Hooks
+	# 10. Flatpaks, DKMS, Microcode, TRIM, Snapper & rEFInd Hooks
 	if command -v flatpak >/dev/null 2>&1; then
 		local fp_count
 		fp_count=$(flatpak list --app --columns=application 2>/dev/null | wc -l)
 		printf " %b Flatpak : %s application(s) installée(s)\n" "${c_info}" "${fp_count}"
+	fi
+	if command -v dkms >/dev/null 2>&1; then
+		local dkms_out dkms_broken
+		dkms_out=$(dkms status 2>/dev/null || true)
+		if [ -n "${dkms_out}" ]; then
+			dkms_broken=$(echo "${dkms_out}" | grep -vi 'installed' || true)
+			if [ -z "${dkms_broken}" ]; then
+				printf " %b Modules DKMS : tous compilés et installés\n" "${c_ok}"
+			else
+				printf " %b Modules DKMS en erreur / non compilés :\n%s\n" "${c_warn}" "${dkms_broken}"
+			fi
+		fi
+	fi
+	if [ -r /sys/devices/system/cpu/cpu0/microcode/version ]; then
+		local ucode_ver
+		ucode_ver=$(cat /sys/devices/system/cpu/cpu0/microcode/version 2>/dev/null || true)
+		printf " %b Microcode CPU actif : %s\n" "${c_ok}" "${ucode_ver:-?}"
+	fi
+	if systemctl is-enabled --quiet fstrim.timer 2>/dev/null; then
+		printf " %b SSD/NVMe TRIM (fstrim.timer) : activé\n" "${c_ok}"
+	else
+		printf " %b SSD/NVMe TRIM (fstrim.timer) : inactif\n" "${c_warn}"
+	fi
+	if [ -f /etc/snapper/configs/root ]; then
+		printf " %b Btrfs Snapper : configuré pour /\n" "${c_info}"
+	fi
+	if command -v sbctl >/dev/null 2>&1; then
+		local sb_state
+		sb_state=$(sbctl status 2>/dev/null | grep -i "Secure Boot:" | head -n 1 | awk '{$1=$2=""; sub(/^ +/, ""); print}')
+		printf " %b Secure Boot (sbctl) : %s\n" "${c_info}" "${sb_state:-installé}"
 	fi
 	if [ -f /etc/pacman.d/hooks/95-archx-refind-icons.hook ]; then
 		printf " %b Hooks Pacman rEFInd : icône os_arch.png & upgrade EFI actifs\n" "${c_ok}"

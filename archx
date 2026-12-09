@@ -93,6 +93,7 @@ Usage:
   archx --stellaris-cosmic    Launch Full-Auto TUXEDO Stellaris (COSMIC Wayland)
   archx --preset <file>       Preload TUXEDO preset file (hostname, user, autologin, bootloader...)
   archx --lang <fr|en>        Set interface language (default: fr)
+  archx -u | --update         Update archx scripts in-place from GitHub (master)
   archx -i | --install        Install archx globally to /usr/local/bin/archx
   archx -h | --help           Show this help
 EOF
@@ -109,6 +110,9 @@ EOF
 			fi
 			echo "archx installé ! Lancez 'sudo archx' ou 'sudo archx --check' depuis n'importe où."
 			exit 0
+		;;
+		"-u" | "--update")
+			mode="update"
 		;;
 		"--check" | "--diag")
 			mode="check"
@@ -203,27 +207,38 @@ live_main_menu(){
 		options+=("6" "Wi-Fi (iwctl)")
 		options+=("7" "${txtlangmenu}")
 		options+=("8" "${txtsetkeymap}")
-		options+=("9" "${txtreboot}")
+		options+=("9" "${txtupdatearchx}")
+		options+=("10" "${txtreboot}")
 
 		local sel
 		sel=$(dialog --backtitle "${apptitle}" --title "${txtlivemainmenu}" \
 			--cancel-button "${txtexit}" --default-item "${nextitem}" \
-			--menu "Mode 100% UEFI / GPT — Choisissez votre mode d'installation :" 0 0 0 \
+			--menu "${txtlivemainprompt}" 0 0 0 \
 			"${options[@]}" 3>&1 1>&2 2>&3)
 		if [ "$?" != "0" ]; then
 			clear
 			break
 		fi
 		case "${sel}" in
-			"1") menu_guided_install; nextitem="9" ;;
-			"2") launch_stellaris_profile "gnome"; nextitem="9" ;;
-			"3") launch_stellaris_profile "plasma"; nextitem="9" ;;
-			"4") launch_stellaris_profile "cinnamon"; nextitem="9" ;;
-			"5") launch_stellaris_profile "cosmic"; nextitem="9" ;;
+			"1") menu_guided_install; nextitem="10" ;;
+			"2") launch_stellaris_profile "gnome"; nextitem="10" ;;
+			"3") launch_stellaris_profile "plasma"; nextitem="10" ;;
+			"4") launch_stellaris_profile "cinnamon"; nextitem="10" ;;
+			"5") launch_stellaris_profile "cosmic"; nextitem="10" ;;
 			"6") connect_wifi_interactive; nextitem="1" ;;
 			"7") menu_language; nextitem="1" ;;
 			"8") live_set_keymap; nextitem="1" ;;
 			"9")
+				clear
+				if self_update_archx; then
+					pressanykey
+					cleanup_dialog_theme
+					exec "${0}" --lang "${lang}"
+				fi
+				pressanykey
+				nextitem="1"
+			;;
+			"10")
 				if dialog --backtitle "${apptitle}" --title "${txtreboot}" --defaultno --yesno "${txtreboot} ?" 0 0; then
 					clear
 					umount -R /mnt 2>/dev/null || true
@@ -239,6 +254,11 @@ live_main_menu(){
 # ------------------------------------------------------------------------------
 # Execution Dispatch
 # ------------------------------------------------------------------------------
+if [ "${mode}" = "update" ]; then
+	self_update_archx
+	exit $?
+fi
+
 if [ "${mode}" = "check" ]; then
 	run_archx_diagnostics
 	exit 0
