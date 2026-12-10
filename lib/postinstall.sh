@@ -388,7 +388,9 @@ post_menu_services(){
 	options+=("zram" "ZRAM Swap en RAM (zram-generator, lz4)" on)
 	options+=("paccache" "Nettoyage auto du cache pacman (paccache.timer)" on)
 	options+=("journald" "Plafonnement du journal systemd-journald à 200M" on)
-	options+=("earlyoom" "Protection anti-freeze RAM/ZRAM (earlyoom)" on)
+	options+=("earlyoom" "Protection anti-freeze RAM/ZRAM (earlyoom, masque systemd-oomd)" on)
+	options+=("thermald" "Intel Dynamic Tuning Technology (thermald — PC portables Intel uniquement)" on)
+	options+=("easyeffects_bt" "Audio avancé : EasyEffects (anti-bruit micro) + Bluetooth LDAC HQ" on)
 	options+=("nvme_health" "Santé NVMe & Firmwares (smartmontools, nvme-cli, fwupd)" on)
 	options+=("flatpak" "Flatpak + Flathub + intégration Discover/GNOME Software" on)
 	options+=("ufw" "Pare-feu UFW (deny incoming + mDNS/KDE Connect/GSConnect/LocalSend)" on)
@@ -433,6 +435,12 @@ post_menu_services(){
 				;;
 				"earlyoom")
 					configure_earlyoom ""
+				;;
+				"thermald")
+					configure_intel_thermald ""
+				;;
+				"easyeffects_bt")
+					configure_audio_easyeffects_bt ""
 				;;
 				"nvme_health")
 					pacman -S --needed --noconfirm smartmontools nvme-cli fwupd 2>/dev/null || true
@@ -681,6 +689,7 @@ post_menu_virt(){
 	options+=("full_boxes" "${txtvirtfullboxes}")
 	options+=("kvm" "${txtvirtkvmonly}")
 	options+=("podman" "${txtvirtpodmanonly}")
+	options+=("ai_quadlets" "${txtvirtaiquadlet}")
 	options+=("cockpit" "${txtvirtcockpitonly}")
 	options+=("vmware" "${txtvirtvmwareonly}")
 
@@ -705,6 +714,11 @@ post_menu_virt(){
 			;;
 			"podman")
 				install_podman_nvidia_suite "" "${target_u}"
+			;;
+			"ai_quadlets")
+				if check_regular_user; then
+					install_podman_ai_quadlets "" "${target_user}"
+				fi
 			;;
 			"cockpit")
 				install_cockpit_suite "" "${target_u}"

@@ -438,8 +438,12 @@ configure_earlyoom(){
 EARLYOOM_ARGS="-r 60 -m 5 -s 10 --avoid '(^|/)(systemd|sshd|gdm|plasmalogin|plasma-login-manager|cosmic-comp|gnome-shell|kwin_wayland|cinnamon|libvirtd|qemu-system-)'"
 EOF
 	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl disable systemd-oomd.service systemd-oomd.socket 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl mask systemd-oomd.service systemd-oomd.socket 2>/dev/null || true
 		arch-chroot "${target_root}" systemctl enable earlyoom.service 2>/dev/null || true
 	else
+		systemctl disable --now systemd-oomd.service systemd-oomd.socket 2>/dev/null || true
+		systemctl mask systemd-oomd.service systemd-oomd.socket 2>/dev/null || true
 		systemctl enable --now earlyoom.service 2>/dev/null || true
 	fi
 }
@@ -447,15 +451,113 @@ EOF
 configure_gaming_extras(){
 	local target_root="${1:-}"
 	local target_user="${2:-}"
-	echo "Configuration Gaming avancée (/etc/gamemode.ini + Steam Download Booster steam_dev.cfg)..."
+	echo "Configuration Gaming avancée (/etc/gamemode.ini + scx_lavd auto-switch + archx-game + Steam Download Booster)..."
 
-	mkdir -p "${target_root}/etc"
+	# Helper script for GameMode start/end hooks (auto-switches scx_loader between scx_lavd and scx_bpfland)
+	mkdir -p "${target_root}/etc" "${target_root}/usr/local/bin"
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-scx-switch"
+#!/bin/bash
+# Non-blocking sched-ext profile switcher called by GameMode start/end hooks
+command -v scxctl >/dev/null 2>&1 || exit 0
+systemctl is-active --quiet scx_loader.service 2>/dev/null || exit 0
+case "${1:-auto}" in
+	gaming)
+		scxctl switch -s scx_lavd -m gaming >/dev/null 2>&1 || scxctl switch -m gaming >/dev/null 2>&1 || true
+	;;
+	*)
+		scxctl switch -s scx_bpfland -m auto >/dev/null 2>&1 || scxctl switch -m auto >/dev/null 2>&1 || true
+	;;
+esac
+exit 0
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-scx-switch"
+
+	# Unified game launch wrapper for Steam / Lutris / Heroic (Wayland, NGX DLSS4, Smooth Motion, HDR, PRIME, GameMode)
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-game"
+#!/bin/bash
+# archx-game — Unified game launch wrapper (Steam / Lutris / Heroic)
+# Examples:
+#   archx-game %command%
+#   archx-game --smooth --hdr %command%
+#   archx-game --x11 %command%
+use_wayland=1
+use_smooth=0
+use_hdr=0
+use_prime=1
+use_gamemode=1
+
+while [ "$#" -gt 0 ]; do
+	case "${1}" in
+		--smooth)      use_smooth=1; shift ;;
+		--hdr)         use_hdr=1; shift ;;
+		--x11)         use_wayland=0; shift ;;
+		--no-prime)    use_prime=0; shift ;;
+		--no-gamemode) use_gamemode=0; shift ;;
+		-h|--help)
+			cat << 'HLP'
+Usage: archx-game [options] <command...>
+
+Options:
+  --smooth       Enable NVIDIA Smooth Motion driver frame generation (NVPRESENT_ENABLE_SMOOTH_MOTION=1)
+  --hdr          Enable Wayland HDR (PROTON_ENABLE_HDR=1, DXVK_HDR=1)
+  --x11          Disable native Proton Wayland driver (fallback to XWayland)
+  --no-prime     Do not auto-wrap with prime-run on hybrid GPUs
+  --no-gamemode  Do not wrap with gamemoderun
+  -h, --help     Show this help
+
+Steam launch examples:
+  archx-game %command%
+  archx-game --smooth --hdr %command%
+HLP
+			exit 0
+		;;
+		--) shift; break ;;
+		*)  break ;;
+	esac
+done
+
+if [ "$#" -eq 0 ]; then
+	echo "Usage: archx-game [--smooth] [--hdr] [--x11] <command...>" >&2
+	exit 1
+fi
+
+export PROTON_ENABLE_NGX_UPDATER="${PROTON_ENABLE_NGX_UPDATER:-1}"
+if [ "${use_wayland}" = "1" ]; then
+	export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
+fi
+if [ "${use_smooth}" = "1" ]; then
+	export NVPRESENT_ENABLE_SMOOTH_MOTION=1
+fi
+if [ "${use_hdr}" = "1" ]; then
+	export PROTON_ENABLE_HDR=1
+	export DXVK_HDR=1
+fi
+
+cmd=("$@")
+if [ "${use_prime}" = "1" ] && command -v prime-run >/dev/null 2>&1; then
+	# Use prime-run only when multiple GPUs are present (hybrid Optimus mode)
+	if [ "$(ls -1 /dev/dri/renderD* 2>/dev/null | wc -l)" -gt 1 ]; then
+		cmd=(prime-run "${cmd[@]}")
+	fi
+fi
+if [ "${use_gamemode}" = "1" ] && command -v gamemoderun >/dev/null 2>&1; then
+	cmd=(gamemoderun "${cmd[@]}")
+fi
+
+exec "${cmd[@]}"
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-game"
+
 	cat << 'EOF' > "${target_root}/etc/gamemode.ini"
 [general]
 renice=10
 ioprio=0
 inhibit_screensaver=1
 softrealtime=auto
+
+[custom]
+start=/usr/local/bin/archx-scx-switch gaming
+end=/usr/local/bin/archx-scx-switch auto
 EOF
 
 	# Steam Linux Download Booster (disables HTTP/2 bottleneck for multi-connection fiber speeds)
@@ -502,10 +604,20 @@ configure_scx_loader(){
 			pacman -S --needed --noconfirm "${spkg}" 2>/dev/null || true
 		done
 	fi
-	mkdir -p "${target_root}/etc"
-	cat << 'EOF' > "${target_root}/etc/scx_loader.toml"
+	mkdir -p "${target_root}/etc/scx_loader" "${target_root}/etc/polkit-1/rules.d"
+	cat << 'EOF' > "${target_root}/etc/scx_loader/config.toml"
 default_sched = "scx_bpfland"
 default_mode = "Auto"
+EOF
+	cp -f "${target_root}/etc/scx_loader/config.toml" "${target_root}/etc/scx_loader.toml"
+
+	# Allow wheel users to switch sched-ext profiles via scxctl (needed for GameMode start/end hooks)
+	cat << 'EOF' > "${target_root}/etc/polkit-1/rules.d/50-archx-scx.rules"
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("org.scx.loader.") === 0 && subject.isInGroup("wheel")) {
+        return polkit.Result.YES;
+    }
+});
 EOF
 	if [ -n "${target_root}" ]; then
 		arch-chroot "${target_root}" systemctl disable scx.service 2>/dev/null || true
@@ -514,6 +626,183 @@ EOF
 		systemctl disable --now scx.service 2>/dev/null || true
 		systemctl enable --now scx_loader.service 2>/dev/null || true
 	fi
+}
+
+# ------------------------------------------------------------------------------
+# Intel Dynamic Tuning Technology (thermald) — Intel platforms only
+# ------------------------------------------------------------------------------
+configure_intel_thermald(){
+	local target_root="${1:-}"
+	local cpu_vendor
+	cpu_vendor=$(grep -m1 "vendor_id" /proc/cpuinfo 2>/dev/null | awk '{print $3}')
+	if [ "${cpu_vendor}" != "GenuineIntel" ]; then
+		echo "thermald ignoré : processeur non-Intel détecté (${cpu_vendor:-inconnu})."
+		return 0
+	fi
+	echo "Installation et activation de thermald (Intel Dynamic Tuning Technology)..."
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm thermald 2>/dev/null || true
+		arch-chroot "${target_root}" systemctl enable thermald.service 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm thermald 2>/dev/null || true
+		systemctl enable --now thermald.service 2>/dev/null || true
+	fi
+}
+
+# ------------------------------------------------------------------------------
+# PipeWire Audio Enhancements: EasyEffects (RNNoise) + Bluetooth LDAC HQ
+# ------------------------------------------------------------------------------
+configure_audio_easyeffects_bt(){
+	local target_root="${1:-}"
+	echo "Installation d'EasyEffects (anti-bruit micro RNNoise/LSP) et configuration Bluetooth LDAC HQ..."
+	local audio_extra_pkgs="easyeffects lsp-plugins libldac"
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm ${audio_extra_pkgs} 2>/dev/null || true
+		arch-chroot "${target_root}" pacman -S --needed --noconfirm rnnoise 2>/dev/null || true
+	else
+		pacman -S --needed --noconfirm ${audio_extra_pkgs} 2>/dev/null || true
+		pacman -S --needed --noconfirm rnnoise 2>/dev/null || true
+	fi
+
+	mkdir -p "${target_root}/etc/wireplumber/wireplumber.conf.d"
+	cat << 'EOF' > "${target_root}/etc/wireplumber/wireplumber.conf.d/51-archx-bluez-hq.conf"
+# Force high-quality LDAC (990kbps) on compatible Bluetooth audio devices
+monitor.bluez.rules = [
+  {
+    matches = [
+      {
+        device.name = "~bluez_card.*"
+      }
+    ]
+    actions = {
+      update-props = {
+        bluez5.a2dp.ldac.quality = "hq"
+      }
+    }
+  }
+]
+EOF
+}
+
+# ------------------------------------------------------------------------------
+# Local AI Lab Stack (Rootless Podman Quadlets: Ollama + Open WebUI + NVIDIA CDI)
+# ------------------------------------------------------------------------------
+install_podman_ai_quadlets(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	if [ -z "${target_user}" ]; then
+		echo "ERREUR : Un utilisateur standard est requis pour déployer les Quadlets Podman rootless."
+		return 1
+	fi
+
+	echo "Déploiement du Lab IA Locale (Podman Quadlets rootless : Ollama + Open WebUI + NVIDIA CDI) pour ${target_user}..."
+	install_podman_nvidia_suite "${target_root}" "${target_user}"
+
+	local qdir="${target_root}/home/${target_user}/.config/containers/systemd"
+	mkdir -p "${qdir}" "${target_root}/home/${target_user}/.ollama" "${target_root}/home/${target_user}/.local/share/open-webui"
+
+	cat << 'EOF' > "${qdir}/archx-ai.network"
+[Network]
+Driver=bridge
+EOF
+
+	cat << 'EOF' > "${qdir}/ollama.container"
+[Unit]
+Description=Ollama Local LLM Server (Podman CDI)
+After=network-online.target
+
+[Container]
+Image=docker.io/ollama/ollama:latest
+ContainerName=ollama
+HostName=ollama
+AddDevice=nvidia.com/gpu=all
+Environment=NVIDIA_VISIBLE_DEVICES=all
+Environment=NVIDIA_DRIVER_CAPABILITIES=compute,utility
+Volume=%h/.ollama:/root/.ollama
+Network=archx-ai.network
+PublishPort=127.0.0.1:11434:11434
+AutoUpdate=registry
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
+EOF
+
+	cat << 'EOF' > "${qdir}/open-webui.container"
+[Unit]
+Description=Open WebUI Frontend for Ollama (Podman)
+After=ollama.service
+Requires=ollama.service
+
+[Container]
+Image=ghcr.io/open-webui/open-webui:main
+ContainerName=open-webui
+HostName=open-webui
+Environment=OLLAMA_BASE_URL=http://ollama:11434
+Volume=%h/.local/share/open-webui:/app/backend/data
+Network=archx-ai.network
+PublishPort=127.0.0.1:3000:8080
+AutoUpdate=registry
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=default.target
+EOF
+
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" chown -R "${target_user}:${target_user}" \
+			"/home/${target_user}/.config/containers" "/home/${target_user}/.ollama" "/home/${target_user}/.local/share/open-webui" 2>/dev/null || true
+		arch-chroot "${target_root}" loginctl enable-linger "${target_user}" 2>/dev/null || true
+	else
+		chown -R "${target_user}:${target_user}" \
+			"/home/${target_user}/.config/containers" "/home/${target_user}/.ollama" "/home/${target_user}/.local/share/open-webui" 2>/dev/null || true
+		loginctl enable-linger "${target_user}" 2>/dev/null || true
+		su - "${target_user}" -c "XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/\$(id -u) systemctl --user start ollama.service open-webui.service" 2>/dev/null || true
+	fi
+
+	echo ""
+	echo "Lab IA Locale configuré via Podman Quadlets !"
+	echo "  - Ollama API : http://127.0.0.1:11434 (modèles stockés dans ~/.ollama)"
+	echo "  - Open WebUI : http://127.0.0.1:3000  (données dans ~/.local/share/open-webui)"
+	echo "  - Démarrage manuel utilisateur : systemctl --user daemon-reload && systemctl --user start open-webui.service"
+}
+
+# ------------------------------------------------------------------------------
+# Quick Config & Package List Snapshot (archx --snapshot-pkglist)
+# ------------------------------------------------------------------------------
+export_archx_snapshot(){
+	local host ts out_dir
+	host=$(hostname 2>/dev/null || echo "archlinux")
+	ts=$(date +%Y%m%d-%H%M%S)
+	out_dir="${1:-/root/archx-snapshot-${host}-${ts}}"
+
+	mkdir -p "${out_dir}"
+	echo "=== Export du snapshot de configuration archx -> ${out_dir} ==="
+	pacman -Qqen > "${out_dir}/pkglist-repo.txt" 2>/dev/null || true
+	pacman -Qqem > "${out_dir}/pkglist-aur.txt" 2>/dev/null || true
+	if command -v flatpak >/dev/null 2>&1; then
+		flatpak list --app --columns=application > "${out_dir}/flatpak-apps.txt" 2>/dev/null || true
+	fi
+	if command -v dkms >/dev/null 2>&1; then
+		dkms status > "${out_dir}/dkms-status.txt" 2>/dev/null || true
+	fi
+	uname -a > "${out_dir}/system-info.txt" 2>/dev/null || true
+	cat /proc/cmdline >> "${out_dir}/system-info.txt" 2>/dev/null || true
+
+	for cfg in /etc/tcc/settings /etc/scx_loader/config.toml /etc/scx_loader.toml /etc/gamemode.ini /etc/mkinitcpio.conf /etc/fstab /etc/pacman.conf; do
+		if [ -f "${cfg}" ]; then
+			cp -f "${cfg}" "${out_dir}/$(basename "${cfg}")" 2>/dev/null || true
+		fi
+	done
+
+	echo "Snapshot exporté avec succès :"
+	ls -lh "${out_dir}"
 }
 
 install_archx_to_target(){
@@ -1789,7 +2078,17 @@ run_archx_diagnostics(){
 		printf " %b Protection anti-freeze (earlyoom) : inactive\n" "${c_info}"
 	fi
 	if [ -f /etc/gamemode.ini ]; then
-		printf " %b Gamemode (/etc/gamemode.ini) : configuré (renice=10, ioprio=0)\n" "${c_ok}"
+		printf " %b Gamemode (/etc/gamemode.ini) : configuré (renice=10, ioprio=0, auto-switch scx)\n" "${c_ok}"
+	fi
+	if [ -x /usr/local/bin/archx-game ]; then
+		printf " %b Wrapper Gaming (archx-game) : installé (/usr/local/bin/archx-game)\n" "${c_ok}"
+	fi
+	if grep -m1 "vendor_id" /proc/cpuinfo 2>/dev/null | grep -q "GenuineIntel"; then
+		if systemctl is-active --quiet thermald.service 2>/dev/null; then
+			printf " %b Intel thermald (DTT) : actif\n" "${c_ok}"
+		else
+			printf " %b Intel thermald (DTT) : inactif ou non installé\n" "${c_info}"
+		fi
 	fi
 	if [ -f /etc/skel/.steam/steam/steam_dev.cfg ]; then
 		printf " %b Steam Download Booster (steam_dev.cfg) : présent\n" "${c_ok}"
@@ -1882,6 +2181,17 @@ run_archx_diagnostics(){
 		local sb_state
 		sb_state=$(sbctl status 2>/dev/null | grep -i "Secure Boot:" | head -n 1 | awk '{$1=$2=""; sub(/^ +/, ""); print}')
 		printf " %b Secure Boot (sbctl) : %s\n" "${c_info}" "${sb_state:-installé}"
+	fi
+	if command -v eac-status >/dev/null 2>&1; then
+		printf " %b CachyOS EAC v2 : outil eac-status disponible\n" "${c_info}"
+	fi
+	if [ -f /etc/wireplumber/wireplumber.conf.d/51-archx-bluez-hq.conf ]; then
+		printf " %b Audio Bluetooth HD (LDAC hq) : configuré\n" "${c_ok}"
+	fi
+	local ai_user
+	ai_user=$(awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	if [ -n "${ai_user}" ] && [ -f "/home/${ai_user}/.config/containers/systemd/ollama.container" ]; then
+		printf " %b Lab IA Locale (Podman Quadlets) : Ollama + Open WebUI configurés pour %s\n" "${c_ok}" "${ai_user}"
 	fi
 	if [ -f /etc/pacman.d/hooks/95-archx-refind-icons.hook ]; then
 		printf " %b Hooks Pacman rEFInd : icône os_arch.png & upgrade EFI actifs\n" "${c_ok}"

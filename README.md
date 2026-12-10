@@ -55,7 +55,8 @@ En mode Full-Auto (ou via `sudo ./archx --install`), `archx` est installé globa
 
 ```bash
 sudo archx                  # Ouvre directement le menu Post-Installation & Maintenance
-sudo archx --check          # Diagnostic complet [OK]/[WARN] (CachyOS, ZRAM, adios, BBR, scx, DKMS, microcode, GPU/CDI, virbr0, UFW, sbctl...)
+sudo archx --check          # Diagnostic complet [OK]/[WARN] (CachyOS, ZRAM, adios, BBR, scx, thermald, DKMS, microcode, GPU/CDI, virbr0, UFW, sbctl, archx-game...)
+sudo archx --snapshot-pkglist [dossier]  # Exporte les listes de paquets (repo/AUR/Flatpak) et fichiers de conf clés (/etc/tcc/settings, scx, gamemode...)
 sudo archx --update         # Met à jour archx depuis GitHub (master) — pratique sur la clé Live en RAM sans reconstruire l'ISO
 sudo archx --lang en        # Force l'interface en anglais
 ```
@@ -104,7 +105,7 @@ sudo archx --lang en        # Force l'interface en anglais
 
 | Bootloader UEFI | Dual-Boot / Multi-OS | Snapshots Btrfs au boot | Spécificités dans `archx` |
 | :--- | :--- | :--- | :--- |
-| **rEFInd** *(défaut Stellaris)* | Auto-détection multi-OS | Non | `refind.conf` optimisé (3 s, `resolution max`), thème OLED `refind-theme-oled-me`, icône `os_arch.png` + 2 hooks Pacman auto |
+| **rEFInd** *(défaut Stellaris)* | Auto-détection multi-OS | Non | `refind.conf` optimisé (3 s, `resolution max`), thème OLED `refind-theme-oled-me`, icône `os_arch.png` + 2 hooks Pacman auto + sous-entrée **« Nomade / Batterie »** (`NVreg_DynamicPowerManagement=0x02`) |
 | **GRUB EFI** | `os-prober` activé | **Oui** (`grub-btrfs`) | Compatible LUKS + entrée Fallback |
 | **Limine EFI** | Manuel | **Oui** (`limine-snapper-sync`) | Syntaxe moderne v8–v10+ (`path: boot():/...`), marqueur `//Snapshots` |
 | **systemd-boot** | Manuel / Windows auto | Non | Léger et minimaliste, entrée Fallback verbeuse dédiée |
@@ -162,7 +163,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 - **Paramètres noyau** *(d'office en Full-Auto, en option en mode Guidé — entrée Fallback toujours verbeuse)* :
   `quiet splash loglevel=0 rd.udev.log_level=0 systemd.show_status=false vt.global_cursor_default=0 nowatchdog nmi_watchdog=0 zswap.enabled=0 mitigations=off ibt=off split_lock_detect=off rcutree.enable_rcu_lazy=1 pcie_aspm=off nvme_core.default_ps_max_latency_us=0 nvidia.NVreg_DynamicPowerManagement=0x00 nvidia-drm.modeset=1 nvidia-drm.fbdev=1` *(options NVIDIA retirées automatiquement sans GPU NVIDIA)*.
 - **ZRAM (`lz4`)** : `zram-generator` (`zram-size = ram`, `lz4`, `swap-priority = 100`) + `vm.swappiness = 180`, `vm.page-cluster = 0`.
-- **I/O & CPU** : udev `adios` sur NVMe/SSD (`bfq` sur HDD), `fstrim.timer`, `scx_loader.service` (`scx_bpfland` Auto, basculable à chaud via `scx-manager`), `ananicy-cpp` + règles CachyOS, `earlyoom` (anti-freeze).
+- **I/O, CPU & Thermique** : udev `adios` sur NVMe/SSD (`bfq` sur HDD), `fstrim.timer`, `thermald` (Intel Dynamic Tuning auto-activé sur CPU Intel), `scx_loader.service` (`/etc/scx_loader/config.toml` sur `scx_bpfland` Auto + règle Polkit `wheel` pour bascule automatique vers **`scx_lavd`** en jeu via GameMode), `ananicy-cpp` + règles CachyOS, `earlyoom` (anti-freeze, avec masquage propre de `systemd-oomd`).
 - **Initramfs & Plymouth** : `mkinitcpio` v40+ (`base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block [sd-encrypt] filesystems fsck`), compression `lz4 -1`, thème Plymouth `spinner`.
 - **Réseau & Sécurité** : NetworkManager + backend `iwd` + `WIRELESS_REGDOM="FR"`, cache DNS local `dnsmasq` sur `127.0.0.1` (`1.1.1.1`/`9.9.9.9`, `except-interface=virbr0`), TCP `BBR` + `fq`, IPv6 réseau désactivé via sysctl (`lo=0` préservé pour Podman/Cockpit/libvirt), pare-feu **UFW** (`deny incoming`, ports mDNS, KDEConnect/GSConnect, LocalSend, Cockpit `9090/tcp` et bridge `virbr0`).
 - **Maintenance** : `MAKEFLAGS="-j$(nproc)"`, `journald` plafonné à `200M`, `paccache.timer`, `smartd` + `nvme-cli` + `fwupd`.
@@ -173,9 +174,10 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 <details>
 <summary><strong>3. Stack Gaming CachyOS & Audio/Multimédia</strong></summary>
 
-- **Gaming** : `cachyos-gaming-meta`, `cachyos-gaming-applications`, `wine-cachyos`, `proton-cachyos-native`, `proton-cachyos-slr`, `umu-launcher`, `steam` (+ `steam_dev.cfg` Download Booster), `lutris`, `heroic-games-launcher`, `Bottles` (Flatpak), `lsfg-vk` (Lossless Scaling Vulkan — d'office en Full-Auto, en option en manuel), `xpadneo-dkms`, `gamescope`, `gamemode` (`/etc/gamemode.ini`), `mangohud`, `goverlay`, module `ntsync`, limites `99-gaming.conf` et cache shaders NVIDIA illimité (`__GL_SHADER_DISK_CACHE_SIZE=1000000000000`).
+- **Gaming** : `cachyos-gaming-meta`, `cachyos-gaming-applications`, `wine-cachyos`, `proton-cachyos-native`, `proton-cachyos-slr`, `umu-launcher`, `steam` (+ `steam_dev.cfg` Download Booster), `lutris`, `heroic-games-launcher`, `Bottles` (Flatpak), `lsfg-vk` (Lossless Scaling Vulkan — d'office en Full-Auto, en option en manuel), `xpadneo-dkms`, `gamescope`, `gamemode` (`/etc/gamemode.ini` avec bascule auto `archx-scx-switch` → `scx_lavd`), `mangohud`, `goverlay`, module `ntsync`, limites `99-gaming.conf` et cache shaders NVIDIA illimité (`__GL_SHADER_DISK_CACHE_SIZE=1000000000000`).
+- **Wrapper de lancement `archx-game`** (`/usr/local/bin/archx-game`) : simplifie les options Steam (`archx-game %command%` pour `gamemoderun` + `prime-run` auto + `PROTON_ENABLE_WAYLAND=1` + `PROTON_ENABLE_NGX_UPDATER=1`, et options `--smooth` pour **NVIDIA Smooth Motion** `NVPRESENT_ENABLE_SMOOTH_MOTION=1`, `--hdr` pour **HDR Wayland**, `--x11`).
 - **Outils GUI CachyOS** : `cachyos-packageinstaller` (+ `paru`, `fuse2`, `fuse3`, `squashfuse`), `cachy-update`, `cachyos-kernel-manager`, `cachyos-sysctl-manager`, `cachyos-hello`, `scx-manager`.
-- **Audio & Polices** : PipeWire complet (`pipewire-pulse`, `pipewire-alsa`, `pipewire-jack`, `wireplumber`), codecs FFmpeg/GStreamer/AV1/x264/x265, polices complètes (`adwaita-fonts`, Noto + CJK + Emoji, Fira Code, JetBrains Mono, Liberation, DejaVu, Roboto, Ubuntu).
+- **Audio & Polices** : PipeWire complet (`pipewire-pulse`, `pipewire-alsa`, `pipewire-jack`, `wireplumber`), **EasyEffects** (`lsp-plugins`, `rnnoise` anti-bruit micro) + **Bluetooth LDAC HQ** (`51-archx-bluez-hq.conf`), codecs FFmpeg/GStreamer/AV1/x264/x265, polices complètes (`adwaita-fonts`, Noto + CJK + Emoji, Fira Code, JetBrains Mono, Liberation, DejaVu, Roboto, Ubuntu).
 
 </details>
 
@@ -185,6 +187,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 - **QEMU / KVM + Libvirt** : `qemu-full`, `libvirt`, `virt-manager`, `virt-viewer`, `edk2-ovmf`, `swtpm` (TPM 2.0), `libguestfs`, `iptables` (backend nft), `nftables`, bridge NAT `virbr0` garanti (`default.xml` + `archx-libvirt-net.service`), `net.ipv4.ip_forward = 1`.
 - **VMware Workstation** : `vmware-keymaps`, `vmware-workstation`, `dkms` + services réseau & USB activés.
 - **Podman (sans Docker) + NVIDIA CDI** : `podman`, `podman-compose`, `buildah`, `skopeo`, `toolbox`, `distrobox`, `netavark`, `aardvark-dns`, `nvidia-container-toolkit`, `subuid`/`subgid` rootless, `/etc/cdi/nvidia.yaml` généré au 1er boot + hook Pacman (`--device nvidia.com/gpu=all`).
+- **Lab IA Locale (option Post-Install)** : déploiement en 1 clic de **Ollama** (`127.0.0.1:11434`) + **Open WebUI** (`127.0.0.1:3000`) via **Podman Quadlets rootless** (`~/.config/containers/systemd/*.container`) avec passthrough GPU `AddDevice=nvidia.com/gpu=all`.
 - **Cockpit Web UI** : `cockpit`, `cockpit-machines`, `cockpit-podman`, `cockpit-storaged`, `cockpit-pacman`, `cockpit-packagekit` sur `https://localhost:9090`.
 
 </details>

@@ -131,6 +131,15 @@ EOF
 "${branding} (${kname} Fallback)" "${bootoptions_fallback} ${ucode_refind}initrd=\\initramfs-${kname}-fallback.img"
 "${branding} (Terminal)"          "${bootoptions_fallback} ${ucode_refind}initrd=\\initramfs-${kname}.img systemd.unit=multi-user.target"
 EOF
+			# Add an optional battery-saving submenu entry when AC/Perf params disable NVIDIA D3cold & ASPM
+			if [[ "${bootoptions}" == *"nvidia.NVreg_DynamicPowerManagement=0x00"* ]]; then
+				local bootoptions_battery
+				bootoptions_battery=$(echo "${bootoptions}" | sed -E \
+					's/nvidia\.NVreg_DynamicPowerManagement=0x00/nvidia.NVreg_DynamicPowerManagement=0x02/g; s/\b(pcie_aspm=off|nvme_core\.default_ps_max_latency_us=0)\b//g; s/  +/ /g; s/^ //; s/ $//')
+				cat << EOF >> /mnt/boot/refind_linux.conf
+"${branding} (Nomade / Batterie)" "${bootoptions_battery} ${ucode_refind}initrd=\\initramfs-${kname}.img"
+EOF
+			fi
 
 			# Deploy custom rEFInd OLED theme, optimized refind.conf, and kernel-matched os_arch.png icon
 			if [ -n "${assetsdir}" ] && [ -d "${assetsdir}/refind" ]; then

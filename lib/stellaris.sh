@@ -744,8 +744,8 @@ EOF
 		arch-chroot /mnt systemctl enable nvidia-suspend.service nvidia-hibernate.service nvidia-resume.service nvidia-powerd.service 2>/dev/null || true
 	fi
 
-	# [9/15] PipeWire + Codecs + Fonts
-	echo ">>> [9/15] Audio PipeWire, codecs multimédia et polices complètes..."
+	# [9/15] PipeWire + Codecs + Fonts + EasyEffects / Bluetooth LDAC HQ
+	echo ">>> [9/15] Audio PipeWire, EasyEffects/LDAC HQ, codecs multimédia et polices complètes..."
 	arch-chroot /mnt pacman -S --needed --noconfirm \
 		pipewire pipewire-audio pipewire-pulse pipewire-alsa pipewire-jack \
 		lib32-pipewire wireplumber pavucontrol \
@@ -755,6 +755,7 @@ EOF
 		ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji \
 		noto-fonts-extra ttf-ubuntu-font-family ttf-fira-code ttf-jetbrains-mono \
 		ttf-roboto adwaita-fonts cantarell-fonts gnu-free-fonts
+	configure_audio_easyeffects_bt "/mnt"
 
 	# [10/15] Desktop Environment (vital core decoupled from extra apps for Arch rolling resilience)
 	if [ "${STELLARIS_DE}" = "gnome" ]; then
@@ -1150,6 +1151,7 @@ EOF
 	configure_zram "/mnt"
 	configure_journald_limit "/mnt"
 	configure_earlyoom "/mnt"
+	configure_intel_thermald "/mnt"
 	configure_scx_loader "/mnt"
 	optimize_mkinitcpio_plymouth "/mnt" "${has_nvidia_gpu}"
 	apply_sysctl_tweaks "/mnt"

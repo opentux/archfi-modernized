@@ -87,6 +87,7 @@ Usage:
   archx                       Auto-detect mode (Live ISO -> Install Menu | Installed OS -> Post-Install)
   archx --post                Launch Post-Installation & Maintenance menu directly
   archx --check | --diag      Run complete post-boot health & configuration check
+  archx --snapshot-pkglist [d] Export installed package lists (repo/AUR/Flatpak) & key configs
   archx --stellaris-gnome     Launch Full-Auto TUXEDO Stellaris (GNOME Wayland)
   archx --stellaris-plasma    Launch Full-Auto TUXEDO Stellaris (KDE Plasma 6 Wayland)
   archx --stellaris-cinnamon  Launch Full-Auto TUXEDO Stellaris (Cinnamon Wayland only)
@@ -116,6 +117,13 @@ EOF
 		;;
 		"--check" | "--diag")
 			mode="check"
+		;;
+		"--snapshot-pkglist")
+			mode="snapshot"
+			if [ -n "${2:-}" ] && [[ "${2}" != -* ]]; then
+				shift
+				snapshot_out_dir="${1}"
+			fi
 		;;
 		"--post")
 			mode="post"
@@ -261,6 +269,11 @@ fi
 
 if [ "${mode}" = "check" ]; then
 	run_archx_diagnostics
+	exit 0
+fi
+
+if [ "${mode}" = "snapshot" ]; then
+	export_archx_snapshot "${snapshot_out_dir:-}"
 	exit 0
 fi
 

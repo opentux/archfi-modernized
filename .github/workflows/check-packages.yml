@@ -58,14 +58,14 @@ jobs:
             cachyos-keyring cachyos-mirrorlist cachyos-v3-mirrorlist cachyos-v4-mirrorlist cachyos-settings
             dkms linux-firmware intel-ucode amd-ucode zram-generator plymouth lz4
             btrfs-progs dosfstools xfsprogs f2fs-tools efibootmgr grub os-prober refind limine sbctl
-            networkmanager iwd wireless-regdb dnsmasq ufw earlyoom snapper snap-pac
+            networkmanager iwd wireless-regdb dnsmasq ufw earlyoom thermald snapper snap-pac
             # GPU
             mesa lib32-mesa intel-media-driver libva-intel-driver libva-utils vdpauinfo
             vulkan-intel lib32-vulkan-intel intel-compute-runtime vpl-gpu-rt
             vulkan-radeon lib32-vulkan-radeon nvidia-open nvidia-open-dkms
             nvidia-utils lib32-nvidia-utils nvidia-settings nvidia-prime libva-nvidia-driver opencl-nvidia cuda
             # Audio & Fonts
-            pipewire pipewire-audio pipewire-pulse pipewire-alsa pipewire-jack lib32-pipewire wireplumber pavucontrol
+            pipewire pipewire-audio pipewire-pulse pipewire-alsa pipewire-jack lib32-pipewire wireplumber pavucontrol easyeffects lsp-plugins libldac
             ffmpeg gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly gst-libav gst-plugin-pipewire gst-plugin-va
             ttf-dejavu ttf-liberation noto-fonts noto-fonts-cjk noto-fonts-emoji noto-fonts-extra
             ttf-ubuntu-font-family ttf-fira-code ttf-jetbrains-mono ttf-roboto adwaita-fonts cantarell-fonts gnu-free-fonts
