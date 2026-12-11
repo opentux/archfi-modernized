@@ -609,14 +609,19 @@ except Exception:
 		if [ -f /etc/tcc/settings ] && command -v python3 >/dev/null 2>&1; then
 			tcc_target_id=$(python3 - << 'PYEOF' 2>/dev/null
 import json, glob
-on_ac = True
-for p in glob.glob("/sys/class/power_supply/*/online"):
-    try:
-        with open(p, "r") as f:
-            on_ac = (f.read().strip() == "1")
-            break
-    except Exception:
-        pass
+online_files = glob.glob("/sys/class/power_supply/*/online")
+if online_files:
+    on_ac = False
+    for p in online_files:
+        try:
+            with open(p, "r") as f:
+                if f.read().strip() == "1":
+                    on_ac = True
+                    break
+        except Exception:
+            pass
+else:
+    on_ac = True
 try:
     with open("/etc/tcc/settings", "r", encoding="utf-8") as f:
         s = json.load(f)
