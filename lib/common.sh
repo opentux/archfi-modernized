@@ -639,12 +639,23 @@ configure_intel_thermald(){
 		echo "thermald ignoré : processeur non-Intel détecté (${cpu_vendor:-inconnu})."
 		return 0
 	fi
-	echo "Installation et activation de thermald (Intel Dynamic Tuning Technology)..."
+	echo "Installation et activation de thermald (Intel Dynamic Tuning Technology, mode --adaptive)..."
 	if [ -n "${target_root}" ]; then
 		arch-chroot "${target_root}" pacman -S --needed --noconfirm thermald 2>/dev/null || true
-		arch-chroot "${target_root}" systemctl enable thermald.service 2>/dev/null || true
 	else
 		pacman -S --needed --noconfirm thermald 2>/dev/null || true
+	fi
+	# Arrow Lake / Meteor Lake (e.g. Core Ultra 275HX CPU 6:198) require --adaptive mode
+	mkdir -p "${target_root}/etc/systemd/system/thermald.service.d"
+	cat << 'EOF' > "${target_root}/etc/systemd/system/thermald.service.d/10-archx-adaptive.conf"
+[Service]
+ExecStart=
+ExecStart=/usr/bin/thermald --systemd --dbus-enable --adaptive
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl enable thermald.service 2>/dev/null || true
+	else
+		systemctl daemon-reload 2>/dev/null || true
 		systemctl enable --now thermald.service 2>/dev/null || true
 	fi
 }
@@ -1068,11 +1079,9 @@ dns=dnsmasq
 EOF
 
 	cat << 'EOF' > "${target_root}/etc/NetworkManager/dnsmasq.d/00-archx-cache.conf"
-# High-speed local DNS cache (Steam, web, pacman) strictly on loopback
-# Compatible with libvirt (virbr0 on 192.168.122.1:53) and Podman aardvark-dns
-bind-interfaces
-listen-address=127.0.0.1
-interface=lo
+# High-speed local DNS cache (Steam, web, pacman) managed by NetworkManager
+# NetworkManager spawns dnsmasq with --listen-address=127.0.0.1 and --bind-dynamic
+# (do NOT add bind-interfaces here, as it conflicts with --bind-dynamic in NM 1.58+)
 except-interface=virbr0
 cache-size=10000
 neg-ttl=60

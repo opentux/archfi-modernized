@@ -64,8 +64,9 @@ stellaris_after_mount(){
 }
 
 stellaris_select_preset(){
+	SELECTED_PRESET_FILE=""
 	if [ -n "${ARCHX_PRESET_FILE:-}" ] && [ -f "${ARCHX_PRESET_FILE}" ]; then
-		echo "${ARCHX_PRESET_FILE}"
+		SELECTED_PRESET_FILE="${ARCHX_PRESET_FILE}"
 		return 0
 	fi
 
@@ -100,7 +101,7 @@ stellaris_select_preset(){
 	elif [ "${#found[@]}" -eq 1 ]; then
 		if dialog --backtitle "${apptitle}" --title "Preset TUXEDO détecté" \
 			--yesno "Un fichier de présélection a été détecté :\n${found[0]}\n\nVoulez-vous charger ses valeurs par défaut ?" 0 0; then
-			echo "${found[0]}"
+			SELECTED_PRESET_FILE="${found[0]}"
 			return 0
 		fi
 		return 1
@@ -120,7 +121,7 @@ stellaris_select_preset(){
 			--menu "Plusieurs profils preset ont été détectés — choisissez la machine cible :" 0 0 0 \
 			"${p_opts[@]}" 3>&1 1>&2 2>&3)
 		if [ "$?" = "0" ] && [ -n "${chosen}" ] && [ "${chosen}" != "__NONE__" ]; then
-			echo "${chosen}"
+			SELECTED_PRESET_FILE="${chosen}"
 			return 0
 		fi
 		return 1
@@ -141,7 +142,8 @@ stellaris_collect_inputs(){
 	local preset_root_pass_hash=""
 	local preset_file=""
 
-	if preset_file=$(stellaris_select_preset); then
+	if stellaris_select_preset && [ -n "${SELECTED_PRESET_FILE:-}" ]; then
+		preset_file="${SELECTED_PRESET_FILE}"
 		local PRESET_HOSTNAME="" PRESET_USER="" PRESET_USER_NOPASSWD="" PRESET_AUTOLOGIN="" PRESET_UNLOCK_KEYRING="" PRESET_BOOTLOADER=""
 		local PRESET_SKIP_PROMPTS="0" PRESET_USER_PASS="" PRESET_ROOT_PASS="" PRESET_USER_PASS_HASH="" PRESET_ROOT_PASS_HASH=""
 		# shellcheck disable=SC1090
@@ -408,9 +410,9 @@ _stellaris_steps(){
 
 	local gpu_pci has_intel_gpu=0 has_amd_gpu=0 has_nvidia_gpu=0 gpu_summary=""
 	gpu_pci=$(lspci 2>/dev/null | grep -iE 'VGA|3D|Display' || true)
-	echo "${gpu_pci}" | grep -iq 'Intel' && has_intel_gpu=1
-	echo "${gpu_pci}" | grep -iqE 'AMD|ATI|Radeon' && has_amd_gpu=1
-	echo "${gpu_pci}" | grep -iq 'NVIDIA' && has_nvidia_gpu=1
+	echo "${gpu_pci}" | grep -iwq 'Intel' && has_intel_gpu=1
+	echo "${gpu_pci}" | grep -iwqE 'AMD|ATI|Radeon' && has_amd_gpu=1
+	echo "${gpu_pci}" | grep -iwq 'NVIDIA' && has_nvidia_gpu=1
 	# Fallback if lspci unavailable: keep classic Intel + NVIDIA Stellaris profile
 	if [ "${has_intel_gpu}" = "0" ] && [ "${has_amd_gpu}" = "0" ] && [ "${has_nvidia_gpu}" = "0" ]; then
 		has_intel_gpu=1
