@@ -555,11 +555,11 @@ EOF
 action="${1:-end}"
 
 # 1. Switch sched-ext profile (scx_lavd gaming <-> scx_bpfland auto)
-if [ -x /usr/local/bin/archx-scx-switch ]; then
+if [ -f /usr/local/bin/archx-scx-switch ]; then
 	if [ "${action}" = "start" ]; then
-		/usr/local/bin/archx-scx-switch gaming
+		/bin/bash /usr/local/bin/archx-scx-switch gaming
 	else
-		/usr/local/bin/archx-scx-switch auto
+		/bin/bash /usr/local/bin/archx-scx-switch auto
 	fi
 fi
 
@@ -660,8 +660,8 @@ inhibit_screensaver=1
 softrealtime=auto
 
 [custom]
-start=/usr/local/bin/archx-gamemode-hook start
-end=/usr/local/bin/archx-gamemode-hook end
+start=/bin/bash /usr/local/bin/archx-gamemode-hook start
+end=/bin/bash /usr/local/bin/archx-gamemode-hook end
 EOF
 
 	# Steam Linux Download Booster (disables HTTP/2 bottleneck for multi-connection fiber speeds)
