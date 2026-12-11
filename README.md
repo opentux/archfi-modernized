@@ -98,7 +98,7 @@ sudo archx --lang en        # Force l'interface en anglais
 ## Stockage, Btrfs & Bootloaders UEFI
 
 - **100 % UEFI / GPT** : vérification stricte de `/sys/firmware/efi/efivars`, exclusion automatique de la clé USB Live, sélection restreinte aux partitions (`part`/`crypt`), conservation possible d'une ESP existante (Dual-Boot) ou d'un `/home` séparé, support **Ext4, XFS, F2FS, Btrfs et LUKS**.
-- **Priorisation UEFI automatique (`BootOrder` + `BootNext`)** : place automatiquement le nouveau bootloader en position #1 dans la NVRAM UEFI (`efibootmgr`, en ciblant le `PARTUUID` exact de l'ESP installée) tout en conservant Windows et les autres entrées juste derrière (pilotable via `PRESET_SET_EFI_DEFAULT="1"` ou interactivement).
+- **Priorisation UEFI automatique (`BootOrder` + `BootNext` + fallback `\EFI\BOOT\BOOTX64.EFI`)** : place automatiquement le nouveau bootloader en position #1 dans la NVRAM UEFI (`efibootmgr`, en ciblant le `PARTUUID` exact de l'ESP installée) tout en conservant Windows et les autres entrées juste derrière (pilotable via `PRESET_SET_EFI_DEFAULT="1"` ou interactivement). Sur une ESP Linux dédiée (sans dossier `EFI/Microsoft` ni `EFI/Apple`), déploie également le bootloader en `\EFI\BOOT\BOOTX64.EFI` (avec thème/config rEFInd synchronisés via hook Pacman) afin que les BIOS réinitialisant `BootOrder` redémarrent toujours sur Arch une fois le disque Linux mis en #1.
 - **Btrfs — Mode Standard vs Mode Lab** :
   - **Mode Standard (`compress=zstd:1`)** : sous-volumes `@`, `@home`, `@snapshots`, `@var_log`, `@pkg` *(optionnellement sans `@snapshots`)*.
   - **Mode Lab (`nodatacow` / `nodatasum`)** : aucun snapshot proposé ni configuré (`@`, `@home`, `@var_log`, `@pkg` uniquement).

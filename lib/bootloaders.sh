@@ -104,7 +104,7 @@ set_uefi_boot_first(){
 	fi
 
 	# Place the newly installed bootloader first in BootOrder while preserving all other entries (Windows, etc.)
-	local cur_order rest_order new_order
+	local cur_order rest_order new_orde
 	cur_order=$(echo "${efi_dump}" | sed -nE 's/^BootOrder:[[:space:]]*([0-9A-Fa-f,]+).*/\1/p' | head -n 1)
 	rest_order=$(echo "${cur_order}" | tr ',' '\n' | grep -ivx "${boot_id}" | paste -sd',' -)
 	if [ -n "${rest_order}" ]; then
@@ -114,8 +114,57 @@ set_uefi_boot_first(){
 	fi
 
 	echo "Priorisation UEFI NVRAM : Boot${boot_id} (${bl_type}) placé en position #1 (BootOrder=${new_order}) + BootNext..."
-	${efi_cmd} -o "${new_order}" >/dev/null 2>&1 || true
-	${efi_cmd} -n "${boot_id}" >/dev/null 2>&1 || true
+	${efi_cmd} -o "${new_order}" >/dev/null || true
+	${efi_cmd} -n "${boot_id}" >/dev/null || true
+}
+
+install_uefi_fallback_loader(){
+	local bl_type="${1:-grub}"
+	local esp_efi="/mnt/boot/EFI"
+	[ -d "${esp_efi}" ] || return 0
+
+	# Safety guard: never overwrite \EFI\BOOT\BOOTX64.EFI on a shared Windows or macOS ESP
+	if find "${esp_efi}" -maxdepth 1 \( -iname 'Microsoft' -o -iname 'Apple' \) 2>/dev/null | grep -q .; then
+		echo "ESP partagée (Windows/macOS détecté) : fallback \\EFI\\BOOT\\BOOTX64.EFI ignoré par sécurité."
+		return 0
+	fi
+
+	mkdir -p "${esp_efi}/BOOT"
+	case "${bl_type}" in
+		"refind")
+			if [ -f "${esp_efi}/refind/refind_x64.efi" ]; then
+				echo "Installation du fallback UEFI rEFInd (\\EFI\\BOOT\\BOOTX64.EFI) sur ESP Linux dédiée..."
+				# Mirror refind directory (refind.conf, icons, drivers_x64, OLED theme) so fallback boot looks identical
+				cp -rf "${esp_efi}/refind/." "${esp_efi}/BOOT/" 2>/dev/null || true
+				mv -f "${esp_efi}/BOOT/refind_x64.efi" "${esp_efi}/BOOT/BOOTX64.EFI"
+				# Prevent fallback rEFInd from listing EFI/refind/refind_x64.efi as a duplicate menu icon
+				if [ -f "${esp_efi}/BOOT/refind.conf" ]; then
+					if grep -Eq '^[[:space:]]*dont_scan_dirs[[:space:]]+' "${esp_efi}/BOOT/refind.conf"; then
+						grep -q 'EFI/refind' "${esp_efi}/BOOT/refind.conf" || \
+							sed -i -E 's|^([[:space:]]*dont_scan_dirs[[:space:]]+)|\1EFI/refind, |' "${esp_efi}/BOOT/refind.conf"
+					else
+						printf '\ndont_scan_dirs +,EFI/refind\n' >> "${esp_efi}/BOOT/refind.conf"
+					fi
+				fi
+			fi
+		;;
+		"grub")
+			if [ -f "${esp_efi}/GRUB/grubx64.efi" ]; then
+				echo "Installation du fallback UEFI GRUB (\\EFI\\BOOT\\BOOTX64.EFI) sur ESP Linux dédiée..."
+				cp -f "${esp_efi}/GRUB/grubx64.efi" "${esp_efi}/BOOT/BOOTX64.EFI"
+			fi
+		;;
+		"limine")
+			if [ -f "${esp_efi}/limine/BOOTX64.EFI" ]; then
+				echo "Installation du fallback UEFI Limine (\\EFI\\BOOT\\BOOTX64.EFI) sur ESP Linux dédiée..."
+				cp -f "${esp_efi}/limine/BOOTX64.EFI" "${esp_efi}/BOOT/BOOTX64.EFI"
+			fi
+		;;
+		"systemd-boot")
+			# bootctl install already deploys /boot/EFI/BOOT/BOOTX64.EFI natively
+			return 0
+		;;
+	esac
 }
 
 install_bootloader_uefi(){
@@ -293,6 +342,17 @@ When=PostTransaction
 Exec=/usr/local/bin/archx-refind-sync-icons
 EOF
 
+				cat << 'EOF' > /mnt/usr/local/bin/archx-refind-upgrade
+#!/bin/bash
+/usr/bin/refind-install
+if [ -f /boot/EFI/BOOT/BOOTX64.EFI ] && [ -f /boot/EFI/refind/refind_x64.efi ] && \
+   ! find /boot/EFI -maxdepth 1 \( -iname 'Microsoft' -o -iname 'Apple' \) 2>/dev/null | grep -q .; then
+	cp -f /boot/EFI/refind/refind_x64.efi /boot/EFI/BOOT/BOOTX64.EFI
+	[ -d /boot/EFI/refind/drivers_x64 ] && cp -rf /boot/EFI/refind/drivers_x64 /boot/EFI/BOOT/
+fi
+EOF
+				chmod 755 /mnt/usr/local/bin/archx-refind-upgrade
+
 				cat << 'EOF' > /mnt/etc/pacman.d/hooks/96-archx-refind-upgrade.hook
 [Trigger]
 Operation=Upgrade
@@ -300,9 +360,9 @@ Type=Package
 Target=refind
 
 [Action]
-Description=Updating rEFInd EFI binary on the ESP...
+Description=Updating rEFInd EFI binary (and fallback BOOTX64.EFI) on the ESP...
 When=PostTransaction
-Exec=/usr/bin/refind-install
+Exec=/usr/local/bin/archx-refind-upgrade
 EOF
 			fi
 		;;
@@ -382,6 +442,8 @@ EOF
 		;;
 	esac
 
+	install_uefi_fallback_loader "${bl_type}"
+
 	if [ "${set_efi_default}" = "1" ]; then
 		set_uefi_boot_first "${bl_type}"
 	fi
@@ -410,7 +472,7 @@ menu_bootloaders_uefi(){
 			--yesno "${txtsetefidefaultdesc}" 0 0; then
 			set_efi_default="1"
 		fi
-		clear
+		clea
 		install_bootloader_uefi "${sel}" "${chosen_kparams}" "Arch Linux (UEFI)" "${set_efi_default}"
 		pressanykey
 	fi
