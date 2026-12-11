@@ -115,6 +115,8 @@ load_strings_fr(){
 	txtsystemdbootdesc="systemd-boot EFI (Léger & rapide — sans snapshots au boot)"
 	txtkparamstitle="Optimisations Noyau (Perf / Lab / Silent Boot)"
 	txtkparamsdesc="Appliquer les paramètres noyau avancés (Silent Boot, nowatchdog, zswap=0, mitigations=off, ibt=off, split_lock_detect=off, rcu_lazy, pcie_aspm=off, nvme APST off, NVIDIA DPM=0) et désactiver IPv6 sur le réseau (via sysctl, loopback ::1 préservé) ?"
+	txtsetefidefaulttitle="Ordre de démarrage UEFI (BootOrder)"
+	txtsetefidefaultdesc="Placer automatiquement ce bootloader en position #1 dans l'UEFI NVRAM (BootOrder + BootNext) pour démarrer dessus dès le prochain reboot ?\n\n(Windows et les autres entrées UEFI restent conservés juste derrière.)"
 	txtrungrubmakeconfig="Exécuter grub-mkconfig ?"
 
 	# Post-Install Menu
@@ -335,6 +337,8 @@ load_strings_en(){
 	txtsystemdbootdesc="systemd-boot EFI (Fast & minimal — no bootable snapshots)"
 	txtkparamstitle="Kernel Optimizations (Perf / Lab / Silent Boot)"
 	txtkparamsdesc="Apply advanced kernel parameters (Silent Boot, nowatchdog, zswap=0, mitigations=off, ibt=off, split_lock_detect=off, rcu_lazy, pcie_aspm=off, nvme APST off, NVIDIA DPM=0) and disable network IPv6 via sysctl (preserving ::1 loopback)?"
+	txtsetefidefaulttitle="UEFI Boot Order (BootOrder)"
+	txtsetefidefaultdesc="Automatically set this bootloader as #1 in UEFI NVRAM (BootOrder + BootNext) to boot into it immediately on next reboot?\n\n(Windows and other UEFI boot entries are preserved right behind it.)"
 	txtrungrubmakeconfig="Run grub-mkconfig?"
 
 	# Post-Install Menu

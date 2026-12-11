@@ -23,6 +23,7 @@ launch_stellaris_profile(){
 	target_autologin="0"
 	target_unlock_keyring="0"
 	target_bootloader="refind"
+	target_set_efi_default="1"
 	install_log="/tmp/archx-stellaris-${STELLARIS_DE}-install.log"
 
 	local nextitem="."
@@ -135,6 +136,7 @@ stellaris_collect_inputs(){
 	local def_autologin="0"
 	local def_unlock_keyring="0"
 	local def_bootloader="refind"
+	local def_set_efi_default="1"
 	local preset_skip="0"
 	local preset_user_pass=""
 	local preset_root_pass=""
@@ -144,7 +146,7 @@ stellaris_collect_inputs(){
 
 	if stellaris_select_preset && [ -n "${SELECTED_PRESET_FILE:-}" ]; then
 		preset_file="${SELECTED_PRESET_FILE}"
-		local PRESET_HOSTNAME="" PRESET_USER="" PRESET_USER_NOPASSWD="" PRESET_AUTOLOGIN="" PRESET_UNLOCK_KEYRING="" PRESET_BOOTLOADER=""
+		local PRESET_HOSTNAME="" PRESET_USER="" PRESET_USER_NOPASSWD="" PRESET_AUTOLOGIN="" PRESET_UNLOCK_KEYRING="" PRESET_BOOTLOADER="" PRESET_SET_EFI_DEFAULT=""
 		local PRESET_SKIP_PROMPTS="0" PRESET_USER_PASS="" PRESET_ROOT_PASS="" PRESET_USER_PASS_HASH="" PRESET_ROOT_PASS_HASH=""
 		# shellcheck disable=SC1090
 		source "${preset_file}" 2>/dev/null || true
@@ -154,6 +156,7 @@ stellaris_collect_inputs(){
 		[ -n "${PRESET_AUTOLOGIN}" ] && def_autologin="${PRESET_AUTOLOGIN}"
 		[ -n "${PRESET_UNLOCK_KEYRING}" ] && def_unlock_keyring="${PRESET_UNLOCK_KEYRING}"
 		[ -n "${PRESET_BOOTLOADER}" ] && def_bootloader="${PRESET_BOOTLOADER}"
+		[ -n "${PRESET_SET_EFI_DEFAULT}" ] && def_set_efi_default="${PRESET_SET_EFI_DEFAULT}"
 		[ -n "${PRESET_SKIP_PROMPTS}" ] && preset_skip="${PRESET_SKIP_PROMPTS}"
 		[ -n "${PRESET_USER_PASS}" ] && preset_user_pass="${PRESET_USER_PASS}"
 		[ -n "${PRESET_ROOT_PASS}" ] && preset_root_pass="${PRESET_ROOT_PASS}"
@@ -168,6 +171,7 @@ stellaris_collect_inputs(){
 		target_autologin="${def_autologin}"
 		target_unlock_keyring="${def_unlock_keyring}"
 		target_bootloader="${def_bootloader}"
+		target_set_efi_default="${def_set_efi_default}"
 	else
 		target_hostname=$(dialog --backtitle "${apptitle}" --title "Nom de la machine (Hostname)" \
 			--inputbox "Entrez le nom de votre PC :" 0 0 "${def_hostname}" 3>&1 1>&2 2>&3)
@@ -287,9 +291,18 @@ stellaris_collect_inputs(){
 			--default-item "${def_bootloader}" --menu "Choisissez le bootloader UEFI à installer automatiquement :" 0 0 0 \
 			"${bl_options[@]}" 3>&1 1>&2 2>&3)
 		[ "$?" != "0" ] || [ -z "${target_bootloader}" ] && target_bootloader="${def_bootloader}"
+
+		local efi_def_flag=""
+		[ "${def_set_efi_default}" = "0" ] && efi_def_flag="--defaultno"
+		if dialog --backtitle "${apptitle}" --title "${txtsetefidefaulttitle}" ${efi_def_flag} \
+			--yesno "${txtsetefidefaultdesc}" 0 0; then
+			target_set_efi_default="1"
+		else
+			target_set_efi_default="0"
+		fi
 	else
 		dialog --backtitle "${apptitle}" --title "Confirmation Preset (${de_label})" \
-			--yesno "Preset chargé ($(basename "${preset_file}")) :\n\n• Hostname   : ${target_hostname}\n• Utilisateur: ${target_user} (NOPASSWD=${target_user_nopasswd})\n• Auto-login : ${target_autologin} (Trousseau libre=${target_unlock_keyring})\n• Bootloader : ${target_bootloader}\n\nLancer l'installation complète maintenant ?" 0 0 || return 1
+			--yesno "Preset chargé ($(basename "${preset_file}")) :\n\n• Hostname   : ${target_hostname}\n• Utilisateur: ${target_user} (NOPASSWD=${target_user_nopasswd})\n• Auto-login : ${target_autologin} (Trousseau libre=${target_unlock_keyring})\n• Bootloader : ${target_bootloader} (UEFI #1=${target_set_efi_default})\n\nLancer l'installation complète maintenant ?" 0 0 || return 1
 	fi
 	return 0
 }
@@ -1165,7 +1178,7 @@ EOF
 	if [ "${has_nvidia_gpu}" != "1" ]; then
 		final_kparams=$(echo "${final_kparams}" | sed -E 's/\b(nvidia\.NVreg_DynamicPowerManagement=0x00|nvidia-drm\.modeset=1|nvidia-drm\.fbdev=1)\b//g; s/  +/ /g; s/^ //; s/ $//')
 	fi
-	install_bootloader_uefi "${target_bootloader}" "${final_kparams}" "TUXEDO Stellaris — CachyOS (${de_label})"
+	install_bootloader_uefi "${target_bootloader}" "${final_kparams}" "TUXEDO Stellaris — CachyOS (${de_label})" "${target_set_efi_default}"
 	install_archx_to_target "/mnt"
 
 	rm -f /mnt/etc/sudoers.d/99-archx-temp 2>/dev/null || true

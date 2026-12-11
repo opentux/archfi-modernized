@@ -98,6 +98,7 @@ sudo archx --lang en        # Force l'interface en anglais
 ## Stockage, Btrfs & Bootloaders UEFI
 
 - **100 % UEFI / GPT** : vérification stricte de `/sys/firmware/efi/efivars`, exclusion automatique de la clé USB Live, sélection restreinte aux partitions (`part`/`crypt`), conservation possible d'une ESP existante (Dual-Boot) ou d'un `/home` séparé, support **Ext4, XFS, F2FS, Btrfs et LUKS**.
+- **Priorisation UEFI automatique (`BootOrder` + `BootNext`)** : place automatiquement le nouveau bootloader en position #1 dans la NVRAM UEFI (`efibootmgr`, en ciblant le `PARTUUID` exact de l'ESP installée) tout en conservant Windows et les autres entrées juste derrière (pilotable via `PRESET_SET_EFI_DEFAULT="1"` ou interactivement).
 - **Btrfs — Mode Standard vs Mode Lab** :
   - **Mode Standard (`compress=zstd:1`)** : sous-volumes `@`, `@home`, `@snapshots`, `@var_log`, `@pkg` *(optionnellement sans `@snapshots`)*.
   - **Mode Lab (`nodatacow` / `nodatasum`)** : aucun snapshot proposé ni configuré (`@`, `@home`, `@var_log`, `@pkg` uniquement).
@@ -122,7 +123,7 @@ Copiez [`archx-preset.conf.example`](./archx-preset.conf.example) en `archx-pres
 ```
 
 Variables principales :
-- `PRESET_HOSTNAME`, `PRESET_USER`, `PRESET_USER_NOPASSWD`, `PRESET_BOOTLOADER`
+- `PRESET_HOSTNAME`, `PRESET_USER`, `PRESET_USER_NOPASSWD`, `PRESET_BOOTLOADER`, `PRESET_SET_EFI_DEFAULT` (`1` = passe le nouveau bootloader en #1 UEFI NVRAM)
 - `PRESET_AUTOLOGIN` (`1`/`0`) et `PRESET_UNLOCK_KEYRING` (`1`/`0`)
 - `PRESET_SKIP_PROMPTS="1"` pour sauter les écrans déjà renseignés
 - **`PRESET_USER_PASS_HASH` / `PRESET_ROOT_PASS_HASH`** *(recommandé)* : mots de passe hashés SHA-512 (`mkpasswd -m sha-512` ou `openssl passwd -6`, entre quotes simples `'...'`, appliqués via `chpasswd -e`) — évite tout mot de passe en clair sur la clé USB.

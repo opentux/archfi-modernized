@@ -18,10 +18,111 @@ detect_extra_kernel_params_mnt(){
 	echo "${kparams}"
 }
 
+set_uefi_boot_first(){
+	local bl_type="${1:-grub}"
+	[ -d /sys/firmware/efi/efivars ] || return 0
+
+	local efi_cmd=""
+	if command -v efibootmgr >/dev/null 2>&1; then
+		efi_cmd="efibootmgr"
+	elif arch-chroot /mnt command -v efibootmgr >/dev/null 2>&1; then
+		efi_cmd="arch-chroot /mnt efibootmgr"
+	else
+		echo "Avertissement : efibootmgr introuvable — ordre de démarrage UEFI inchangé."
+		return 0
+	fi
+
+	local esp_partuuid=""
+	if [ -n "${bootdev:-}" ]; then
+		esp_partuuid=$(blkid -s PARTUUID -o value "${bootdev}" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+	fi
+
+	local loader_pat="" label_pat="" fallback_label="" fallback_loader=""
+	case "${bl_type}" in
+		"refind")
+			loader_pat='refind_x64\.efi'
+			label_pat='rEFInd'
+			fallback_label="rEFInd Boot Manager"
+			fallback_loader='\EFI\refind\refind_x64.efi'
+		;;
+		"grub")
+			loader_pat='grubx64\.efi'
+			label_pat='GRUB'
+			fallback_label="GRUB"
+			fallback_loader='\EFI\GRUB\grubx64.efi'
+		;;
+		"limine")
+			loader_pat='limine[\\/]+BOOTX64\.EFI'
+			label_pat='Limine'
+			fallback_label="Arch Linux (Limine)"
+			fallback_loader='\EFI\limine\BOOTX64.EFI'
+		;;
+		"systemd-boot")
+			loader_pat='systemd-bootx64\.efi'
+			label_pat='Linux Boot Manager'
+			fallback_label="Linux Boot Manager"
+			fallback_loader='\EFI\systemd\systemd-bootx64.efi'
+		;;
+		*)
+			return 0
+		;;
+	esac
+
+	local efi_dump boot_id=""
+	efi_dump=$(${efi_cmd} -v 2>/dev/null || true)
+
+	# 1. Exact match: target ESP PARTUUID + bootloader EFI binary path (handles multi-disk / dual-ESP setups)
+	if [ -n "${esp_partuuid}" ]; then
+		boot_id=$(echo "${efi_dump}" | grep -i "${esp_partuuid}" | grep -iE "${loader_pat}" | tail -n 1 | sed -nE 's/^Boot([0-9A-Fa-f]{4})\*?.*/\1/p')
+	fi
+
+	# 2. If no NVRAM entry points to our ESP yet (e.g. refind-install skipped inside chroot), create one cleanly
+	if [ -z "${boot_id}" ] && [ -n "${bootdev:-}" ] && [ -n "${fallback_loader}" ]; then
+		local boot_disk boot_partnum
+		boot_disk=$(get_parent_disk "${bootdev}")
+		boot_partnum=$(lsblk -no PARTN "${bootdev}" 2>/dev/null | head -n 1)
+		[ -z "${boot_partnum}" ] && boot_partnum="1"
+		${efi_cmd} --create --disk "${boot_disk}" --part "${boot_partnum}" \
+			--label "${fallback_label}" --loader "${fallback_loader}" --unicode >/dev/null 2>&1 || true
+		efi_dump=$(${efi_cmd} -v 2>/dev/null || true)
+		if [ -n "${esp_partuuid}" ]; then
+			boot_id=$(echo "${efi_dump}" | grep -i "${esp_partuuid}" | grep -iE "${loader_pat}" | tail -n 1 | sed -nE 's/^Boot([0-9A-Fa-f]{4})\*?.*/\1/p')
+		fi
+	fi
+
+	# 3. Fallback match by loader binary path, then by entry label
+	if [ -z "${boot_id}" ]; then
+		boot_id=$(echo "${efi_dump}" | grep -iE "${loader_pat}" | tail -n 1 | sed -nE 's/^Boot([0-9A-Fa-f]{4})\*?.*/\1/p')
+	fi
+	if [ -z "${boot_id}" ]; then
+		boot_id=$(echo "${efi_dump}" | grep -iE "${label_pat}" | tail -n 1 | sed -nE 's/^Boot([0-9A-Fa-f]{4})\*?.*/\1/p')
+	fi
+
+	if [ -z "${boot_id}" ]; then
+		echo "Avertissement : Impossible de localiser l'entrée UEFI NVRAM pour ${bl_type}."
+		return 0
+	fi
+
+	# Place the newly installed bootloader first in BootOrder while preserving all other entries (Windows, etc.)
+	local cur_order rest_order new_order
+	cur_order=$(echo "${efi_dump}" | sed -nE 's/^BootOrder:[[:space:]]*([0-9A-Fa-f,]+).*/\1/p' | head -n 1)
+	rest_order=$(echo "${cur_order}" | tr ',' '\n' | grep -ivx "${boot_id}" | paste -sd',' -)
+	if [ -n "${rest_order}" ]; then
+		new_order="${boot_id},${rest_order}"
+	else
+		new_order="${boot_id}"
+	fi
+
+	echo "Priorisation UEFI NVRAM : Boot${boot_id} (${bl_type}) placé en position #1 (BootOrder=${new_order}) + BootNext..."
+	${efi_cmd} -o "${new_order}" >/dev/null 2>&1 || true
+	${efi_cmd} -n "${boot_id}" >/dev/null 2>&1 || true
+}
+
 install_bootloader_uefi(){
 	local bl_type="${1:-grub}"
 	local custom_kparams="${2:-}"
 	local branding="${3:-Arch Linux (UEFI)}"
+	local set_efi_default="${4:-1}"
 
 	local extra_kparams="${custom_kparams}"
 	if [ -z "${extra_kparams}" ]; then
@@ -280,6 +381,10 @@ EOF
 			arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg
 		;;
 	esac
+
+	if [ "${set_efi_default}" = "1" ]; then
+		set_uefi_boot_first "${bl_type}"
+	fi
 }
 
 menu_bootloaders_uefi(){
@@ -300,8 +405,13 @@ menu_bootloaders_uefi(){
 			chosen_kparams="${ARCHX_PERF_KPARAMS}"
 			configure_disable_ipv6_sysctl "/mnt"
 		fi
+		local set_efi_default="0"
+		if dialog --backtitle "${apptitle}" --title "${txtsetefidefaulttitle}" \
+			--yesno "${txtsetefidefaultdesc}" 0 0; then
+			set_efi_default="1"
+		fi
 		clear
-		install_bootloader_uefi "${sel}" "${chosen_kparams}"
+		install_bootloader_uefi "${sel}" "${chosen_kparams}" "Arch Linux (UEFI)" "${set_efi_default}"
 		pressanykey
 	fi
 }

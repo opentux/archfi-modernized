@@ -38,6 +38,10 @@ PRESET_UNLOCK_KEYRING="0"
 # Note: Bootable Btrfs snapshots are only supported with grub or limine.
 PRESET_BOOTLOADER="refind"
 
+# Automatically place the newly installed bootloader #1 in UEFI NVRAM (BootOrder + BootNext)
+# Preserves Windows and other existing UEFI entries right behind it (1 = Yes, 0 = Keep current BIOS order)
+PRESET_SET_EFI_DEFAULT="1"
+
 # Optional: if "1", skips the hostname / user / sudo / autologin / bootloader prompts
 # and only asks for passwords (unless a password/hash variable is also set)
 PRESET_SKIP_PROMPTS="0"
