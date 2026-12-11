@@ -153,7 +153,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 | **Noyau & DKMS** | `linux-cachyos`, `linux-cachyos-headers`, `dkms`, `cachyos-settings` | En-têtes + DKMS prêts pour modules hors-arbre |
 | **NVIDIA (Turing+)** | `linux-cachyos-nvidia-open` *(ou `nvidia-open` / `nvidia-open-dkms`)*, `nvidia-utils`, `lib32-nvidia-utils`, `nvidia-prime`, `libva-nvidia-driver`, `opencl-nvidia`, `cuda` | `/etc/modprobe.d/nvidia.conf` (`modeset=1 fbdev=1`), `nvidia-suspend`/`hibernate`/`resume`/`powerd`, cache shaders illimité *(legacy GTX 900/1000 via `nvidia-580xx-dkms` AUR en post-install)* |
 | **Intel / AMD (auto)** | **Intel** : `mesa`, `intel-media-driver`, `vulkan-intel`, `intel-compute-runtime`, `vpl-gpu-rt` — **AMD** : `mesa`, `vulkan-radeon` | Auto-détection `lspci` + microcode `intel-ucode` / `amd-ucode` |
-| **TUXEDO Stellaris** | `tuxedo-drivers-dkms`, `tuxedo-control-center-bin` | Masquage des services concurrents (`power-profiles-daemon`, `tuned`, `tlp`), activation `tccd`, patch 1er boot (`Reduced capacity ~90%`, rétroéclairage clavier OS, profil gaming **`Custom-Perf`** cloné dynamiquement depuis `__profile_max_performance__` avec `useMaxPerfGov=true` + ventilateurs `Freezy 45-90%`, tray `+3s`) |
+| **TUXEDO Stellaris** | `tuxedo-drivers-dkms`, `tuxedo-control-center-bin` | Masquage des services concurrents (`power-profiles-daemon`, `tuned`, `tlp`), activation `tccd`, patch 1er boot (`Reduced capacity ~90%`, rétroéclairage clavier OS, profil gaming **`Custom-Perf`** cloné dynamiquement depuis `__profile_max_performance__` avec `useMaxPerfGov=true` + ventilateurs `Freezy 45-90%`, tray `+5s`) |
 
 </details>
 

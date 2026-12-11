@@ -1325,7 +1325,7 @@ fi'
 configure_tuxedo_tcc_defaults(){
 	local target_root="${1:-}"
 	local target_user="${2:-}"
-	echo "Configuration TUXEDO Control Center (batterie Reduced capacity ~90%, rétroéclairage OS, profil gaming Custom-Perf, autostart +3s)..."
+	echo "Configuration TUXEDO Control Center (batterie Reduced capacity ~90%, rétroéclairage OS, profil gaming Custom-Perf, autostart +5s)..."
 
 	# 1. Helper script + first-boot service to patch /etc/tcc/settings and clone hardware-native Custom-Perf profile
 	mkdir -p "${target_root}/usr/local/bin" "${target_root}/etc/systemd/system"
@@ -1457,7 +1457,7 @@ EOF
 		[ -f /etc/tcc/settings ] && /usr/local/bin/archx-tcc-configure || true
 	fi
 
-	# 2. Delayed TUXEDO Control Center tray autostart (sleep 3s) to ensure reliable startup
+	# 2. Delayed TUXEDO Control Center tray autostart (sleep 5s) to ensure reliable startup
 	local tcc_desktop_name="tuxedo-control-center-tray.desktop"
 	local tcc_src=""
 	for candidate in "${target_root}"/etc/xdg/autostart/*tuxedo*.desktop "${target_root}"/etc/xdg/autostart/*tcc*.desktop; do
@@ -1480,13 +1480,13 @@ EOF
 		mkdir -p "${adir}"
 		if [ -n "${tcc_src}" ]; then
 			cp -f "${tcc_src}" "${adir}/${tcc_desktop_name}"
-			sed -i "s|^Exec=.*|Exec=sh -c \"sleep 3 \&\& ${tcc_bin} --tray\"|" "${adir}/${tcc_desktop_name}"
+			sed -i "s|^Exec=.*|Exec=sh -c \"sleep 5 \&\& ${tcc_bin} --tray\"|" "${adir}/${tcc_desktop_name}"
 		else
 			cat << EOF > "${adir}/${tcc_desktop_name}"
 [Desktop Entry]
 Name=TUXEDO Control Center
 Comment=Tray icon for TUXEDO Control Center
-Exec=sh -c "sleep 3 && ${tcc_bin} --tray"
+Exec=sh -c "sleep 5 && ${tcc_bin} --tray"
 Terminal=false
 Type=Application
 Icon=tuxedo-control-center
