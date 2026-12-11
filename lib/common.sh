@@ -548,6 +548,110 @@ exec "${cmd[@]}"
 EOF
 	chmod 755 "${target_root}/usr/local/bin/archx-game"
 
+	# Unified GameMode start/end hook (DE-agnostic: sched-ext + TUXEDO TCC Custom-Perf + PPD fallback + notify-send)
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-gamemode-hook"
+#!/bin/bash
+# Unified GameMode hook called by /etc/gamemode.ini [custom] start/end
+action="${1:-end}"
+
+# 1. Switch sched-ext profile (scx_lavd gaming <-> scx_bpfland auto)
+if [ -x /usr/local/bin/archx-scx-switch ]; then
+	if [ "${action}" = "start" ]; then
+		/usr/local/bin/archx-scx-switch gaming
+	else
+		/usr/local/bin/archx-scx-switch auto
+	fi
+fi
+
+# 2. Switch TUXEDO Control Center profile dynamically (or powerprofilesctl on non-TUXEDO hosts)
+if systemctl is-active --quiet tccd.service 2>/dev/null && command -v gdbus >/dev/null 2>&1; then
+	tcc_target_id=""
+	if [ "${action}" = "start" ]; then
+		if [ -f /etc/tcc/profiles ] && command -v python3 >/dev/null 2>&1; then
+			tcc_target_id=$(python3 - << 'PYEOF' 2>/dev/null
+import json
+try:
+    with open("/etc/tcc/profiles", "r", encoding="utf-8") as f:
+        profiles = json.load(f)
+    for p in profiles:
+        if isinstance(p, dict) and p.get("name", "").lower() in ("custom-perf", "custom_perf"):
+            print(p.get("id", ""))
+            break
+except Exception:
+    pass
+PYEOF
+)
+		fi
+		# Fallback to live D-Bus query if /etc/tcc/profiles was not matched
+		if [ -z "${tcc_target_id}" ] && command -v python3 >/dev/null 2>&1; then
+			tcc_target_id=$(gdbus call --system --dest com.tuxedocomputers.tccd \
+				--object-path /com/tuxedocomputers/tccd \
+				--method com.tuxedocomputers.tccd.GetProfilesJSON 2>/dev/null | python3 -c '
+import sys, ast, json
+try:
+    raw = sys.stdin.read().strip()
+    s = ast.literal_eval(raw)[0]
+    for p in json.loads(s):
+        if p.get("name", "").lower() in ("custom-perf", "custom_perf"):
+            print(p.get("id", ""))
+            break
+except Exception:
+    pass
+' 2>/dev/null)
+		fi
+		if [ -n "${tcc_target_id}" ]; then
+			gdbus call --system --dest com.tuxedocomputers.tccd \
+				--object-path /com/tuxedocomputers/tccd \
+				--method com.tuxedocomputers.tccd.SetTempProfileById -- "${tcc_target_id}" >/dev/null 2>&1 || true
+		fi
+	else
+		# Restore configured AC/battery default profile from /etc/tcc/settings
+		if [ -f /etc/tcc/settings ] && command -v python3 >/dev/null 2>&1; then
+			tcc_target_id=$(python3 - << 'PYEOF' 2>/dev/null
+import json, glob
+on_ac = True
+for p in glob.glob("/sys/class/power_supply/*/online"):
+    try:
+        with open(p, "r") as f:
+            on_ac = (f.read().strip() == "1")
+            break
+    except Exception:
+        pass
+try:
+    with open("/etc/tcc/settings", "r", encoding="utf-8") as f:
+        s = json.load(f)
+    smap = s.get("stateMap", {})
+    print(smap.get("power_ac" if on_ac else "power_bat", "__profile_max_performance__"))
+except Exception:
+    print("__profile_max_performance__")
+PYEOF
+)
+		fi
+		tcc_target_id="${tcc_target_id:-__profile_max_performance__}"
+		gdbus call --system --dest com.tuxedocomputers.tccd \
+			--object-path /com/tuxedocomputers/tccd \
+			--method com.tuxedocomputers.tccd.SetTempProfileById -- "${tcc_target_id}" >/dev/null 2>&1 || true
+	fi
+elif command -v powerprofilesctl >/dev/null 2>&1 && systemctl is-active --quiet power-profiles-daemon.service 2>/dev/null; then
+	if [ "${action}" = "start" ]; then
+		powerprofilesctl set performance >/dev/null 2>&1 || true
+	else
+		powerprofilesctl set balanced >/dev/null 2>&1 || true
+	fi
+fi
+
+# 3. Desktop notification (Freedesktop Notifications — GNOME, Plasma, Cinnamon, COSMIC, Hyprland)
+if command -v notify-send >/dev/null 2>&1; then
+	if [ "${action}" = "start" ]; then
+		notify-send -a "GameMode" "GameMode: Custom-Perf & scx_lavd actifs" >/dev/null 2>&1 || true
+	else
+		notify-send -a "GameMode" "GameMode: Profil normal & scx_bpfland restaurés" >/dev/null 2>&1 || true
+	fi
+fi
+exit 0
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-gamemode-hook"
+
 	cat << 'EOF' > "${target_root}/etc/gamemode.ini"
 [general]
 renice=10
@@ -556,8 +660,8 @@ inhibit_screensaver=1
 softrealtime=auto
 
 [custom]
-start=/usr/local/bin/archx-scx-switch gaming
-end=/usr/local/bin/archx-scx-switch auto
+start=/usr/local/bin/archx-gamemode-hook start
+end=/usr/local/bin/archx-gamemode-hook end
 EOF
 
 	# Steam Linux Download Booster (disables HTTP/2 bottleneck for multi-connection fiber speeds)
@@ -1221,19 +1325,33 @@ fi'
 configure_tuxedo_tcc_defaults(){
 	local target_root="${1:-}"
 	local target_user="${2:-}"
-	echo "Configuration TUXEDO Control Center (batterie Reduced capacity ~90%, désactivation rétroéclairage tccd, autostart +3s)..."
+	echo "Configuration TUXEDO Control Center (batterie Reduced capacity ~90%, rétroéclairage OS, profil gaming Custom-Perf, autostart +3s)..."
 
-	# 1. Helper script + first-boot service to safely patch /etc/tcc/settings after tccd generates hardware defaults
+	# 1. Helper script + first-boot service to patch /etc/tcc/settings and clone hardware-native Custom-Perf profile
 	mkdir -p "${target_root}/usr/local/bin" "${target_root}/etc/systemd/system"
 	cat << 'EOF' > "${target_root}/usr/local/bin/archx-tcc-configure"
 #!/bin/bash
-for _ in $(seq 1 15); do
+for _ in $(seq 1 20); do
 	[ -f /etc/tcc/settings ] && break
 	sleep 1
 done
-sleep 1
+sleep 2
+
+# Query live tccd D-Bus BEFORE stopping it so we can clone the hardware-native Max Performance profile
+RAW_PROFILES=""
+if command -v gdbus >/dev/null 2>&1; then
+	for _ in $(seq 1 10); do
+		RAW_PROFILES=$(gdbus call --system --dest com.tuxedocomputers.tccd \
+			--object-path /com/tuxedocomputers/tccd \
+			--method com.tuxedocomputers.tccd.GetProfilesJSON 2>/dev/null || true)
+		[ -n "${RAW_PROFILES}" ] && break
+		sleep 1
+	done
+fi
+
 systemctl stop tccd.service 2>/dev/null || true
 mkdir -p /etc/tcc
+
 if [ -f /etc/tcc/settings ]; then
 	cp -f /etc/tcc/settings /etc/tcc/settings.bak
 	if command -v python3 >/dev/null 2>&1; then
@@ -1255,6 +1373,63 @@ PYEOF
 		sed -i 's/"chargingProfile":[[:space:]]*"[^"]*"/"chargingProfile": "balanced"/g' /etc/tcc/settings
 	fi
 fi
+
+# Create hardware-adapted Custom-Perf profile (cloned from __profile_max_performance__) if absent
+if [ -n "${RAW_PROFILES}" ] && command -v python3 >/dev/null 2>&1; then
+	RAW_PROFILES="${RAW_PROFILES}" python3 - << 'PYEOF'
+import os, ast, json, copy
+
+profiles_path = "/etc/tcc/profiles"
+existing = []
+if os.path.isfile(profiles_path):
+    try:
+        with open(profiles_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+            if isinstance(loaded, list):
+                existing = loaded
+    except Exception:
+        existing = []
+
+if any(isinstance(p, dict) and p.get("name", "").lower() in ("custom-perf", "custom_perf") for p in existing):
+    raise SystemExit(0)
+
+raw = os.environ.get("RAW_PROFILES", "").strip()
+try:
+    parsed_tuple = ast.literal_eval(raw)
+    all_profiles = json.loads(parsed_tuple[0])
+except Exception:
+    raise SystemExit(0)
+
+base = None
+for cand_id in ("__profile_max_performance__", "__default_custom_profile__"):
+    for p in all_profiles:
+        if isinstance(p, dict) and p.get("id") == cand_id:
+            base = copy.deepcopy(p)
+            break
+    if base is not None:
+        break
+if base is None and all_profiles:
+    base = copy.deepcopy(all_profiles[-1])
+if base is None:
+    raise SystemExit(0)
+
+base["id"] = "archx_custom_perf"
+base["name"] = "Custom-Perf"
+base["description"] = "Unleashed performance governor with proactive Freezy cooling (45-90% fan) for GameMode."
+base.setdefault("cpu", {})["useMaxPerfGov"] = True
+fan = base.setdefault("fan", {})
+fan["useControl"] = True
+fan["fanProfile"] = "Freezy"
+fan["minimumFanspeed"] = 45
+fan["maximumFanspeed"] = 90
+fan.setdefault("offsetFanspeed", 0)
+
+existing.append(base)
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(existing, f, separators=(",", ":"))
+PYEOF
+fi
+
 systemctl start tccd.service 2>/dev/null || true
 touch /var/lib/archx-tcc-configured
 EOF
@@ -2087,7 +2262,7 @@ run_archx_diagnostics(){
 		printf " %b Protection anti-freeze (earlyoom) : inactive\n" "${c_info}"
 	fi
 	if [ -f /etc/gamemode.ini ]; then
-		printf " %b Gamemode (/etc/gamemode.ini) : configuré (renice=10, ioprio=0, auto-switch scx)\n" "${c_ok}"
+		printf " %b Gamemode (/etc/gamemode.ini) : configuré (renice=10, ioprio=0, archx-gamemode-hook scx+TCC)\n" "${c_ok}"
 	fi
 	if [ -x /usr/local/bin/archx-game ]; then
 		printf " %b Wrapper Gaming (archx-game) : installé (/usr/local/bin/archx-game)\n" "${c_ok}"
@@ -2142,10 +2317,11 @@ run_archx_diagnostics(){
 
 	# 9. TUXEDO TCC & Firewall UFW
 	if systemctl is-active --quiet tccd.service 2>/dev/null; then
-		local tcc_prof tcc_kb
+		local tcc_prof tcc_kb tcc_cp="absent"
 		tcc_prof=$(grep -o '"chargingProfile":[[:space:]]*"[^"]*"' /etc/tcc/settings 2>/dev/null | head -n 1)
 		tcc_kb=$(grep -o '"keyboardBacklightControlEnabled":[[:space:]]*[a-z]*' /etc/tcc/settings 2>/dev/null | head -n 1)
-		printf " %b TUXEDO tccd actif (%s | %s)\n" "${c_ok}" "${tcc_prof:-?}" "${tcc_kb:-?}"
+		grep -qi '"name":[[:space:]]*"Custom[-_]Perf"' /etc/tcc/profiles 2>/dev/null && tcc_cp="Custom-Perf OK"
+		printf " %b TUXEDO tccd actif (%s | %s | %s)\n" "${c_ok}" "${tcc_prof:-?}" "${tcc_kb:-?}" "${tcc_cp}"
 	else
 		printf " %b TUXEDO tccd non actif (normal sur machine non-TUXEDO)\n" "${c_info}"
 	fi
