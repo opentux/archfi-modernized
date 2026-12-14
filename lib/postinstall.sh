@@ -828,6 +828,14 @@ post_menu_secureboot(){
 	fi
 }
 
+post_menu_eac(){
+	if dialog --backtitle "${apptitle}" --title "${txteactitle}" --defaultno --yesno "${txteacdesc}" 0 0; then
+		clear
+		configure_cachyos_eac_v2
+		pressanykey
+	fi
+}
+
 menu_postinstall(){
 	local default_item="1"
 	while true; do
@@ -846,8 +854,9 @@ menu_postinstall(){
 		options+=("12" "${txtappsmenu}")
 		options+=("13" "${txtaurmenu}")
 		options+=("14" "${txtsecurebootmenu}")
-		options+=("15" "${txtdiagmenu}")
-		options+=("16" "${txtreboot}")
+		options+=("15" "${txteacmenu}")
+		options+=("16" "${txtdiagmenu}")
+		options+=("17" "${txtreboot}")
 
 		local sel
 		sel=$(dialog --backtitle "${apptitle}" --title "${txtpostmainmenu}" \
@@ -874,13 +883,14 @@ menu_postinstall(){
 			"12") post_menu_apps; default_item="13" ;;
 			"13") post_menu_aur; default_item="14" ;;
 			"14") post_menu_secureboot; default_item="15" ;;
-			"15")
+			"15") post_menu_eac; default_item="16" ;;
+			"16")
 				clear
 				run_archx_diagnostics
 				pressanykey
-				default_item="16"
+				default_item="17"
 			;;
-			"16")
+			"17")
 				if dialog --backtitle "${apptitle}" --title "${txtreboot}" --yesno "${txtreboot} ?" 0 0; then
 					rm -f /etc/sudoers.d/99-archx-temp 2>/dev/null || true
 					clear

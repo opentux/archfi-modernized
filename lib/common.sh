@@ -478,18 +478,22 @@ EOF
 # archx-game — Unified game launch wrapper (Steam / Lutris / Heroic)
 # Examples:
 #   archx-game %command%
-#   archx-game --smooth --hdr %command%
-#   archx-game --x11 %command%
+#   archx-game --dlss4 --smooth --hdr %command%
+#   archx-game --hud --x11 %command%
 use_wayland=1
 use_smooth=0
+use_dlss4=0
 use_hdr=0
+use_hud=0
 use_prime=1
 use_gamemode=1
 
 while [ "$#" -gt 0 ]; do
 	case "${1}" in
 		--smooth)      use_smooth=1; shift ;;
+		--dlss4)       use_dlss4=1; shift ;;
 		--hdr)         use_hdr=1; shift ;;
+		--hud)         use_hud=1; shift ;;
 		--x11)         use_wayland=0; shift ;;
 		--no-prime)    use_prime=0; shift ;;
 		--no-gamemode) use_gamemode=0; shift ;;
@@ -498,8 +502,10 @@ while [ "$#" -gt 0 ]; do
 Usage: archx-game [options] <command...>
 
 Options:
+  --dlss4        Force latest DLSS 4 Transformer model / Preset K via NVAPI DRS override
   --smooth       Enable NVIDIA Smooth Motion driver frame generation (NVPRESENT_ENABLE_SMOOTH_MOTION=1)
   --hdr          Enable Wayland HDR (PROTON_ENABLE_HDR=1, DXVK_HDR=1)
+  --hud          Enable MangoHud performance overlay
   --x11          Disable native Proton Wayland driver (fallback to XWayland)
   --no-prime     Do not auto-wrap with prime-run on hybrid GPUs
   --no-gamemode  Do not wrap with gamemoderun
@@ -507,7 +513,7 @@ Options:
 
 Steam launch examples:
   archx-game %command%
-  archx-game --smooth --hdr %command%
+  archx-game --dlss4 --smooth --hdr %command%
 HLP
 			exit 0
 		;;
@@ -517,13 +523,17 @@ HLP
 done
 
 if [ "$#" -eq 0 ]; then
-	echo "Usage: archx-game [--smooth] [--hdr] [--x11] <command...>" >&2
+	echo "Usage: archx-game [--dlss4] [--smooth] [--hdr] [--hud] [--x11] <command...>" >&2
 	exit 1
 fi
 
 export PROTON_ENABLE_NGX_UPDATER="${PROTON_ENABLE_NGX_UPDATER:-1}"
 if [ "${use_wayland}" = "1" ]; then
 	export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
+fi
+if [ "${use_dlss4}" = "1" ]; then
+	export PROTON_DLSS_UPGRADE=1
+	export DXVK_NVAPI_DRS_SETTINGS="${DXVK_NVAPI_DRS_SETTINGS:+${DXVK_NVAPI_DRS_SETTINGS},}NGX_DLSS_SR_OVERRIDE=on,NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest,NGX_DLSS_RR_OVERRIDE=on,NGX_DLSS_RR_OVERRIDE_RENDER_PRESET_SELECTION=render_preset_latest"
 fi
 if [ "${use_smooth}" = "1" ]; then
 	export NVPRESENT_ENABLE_SMOOTH_MOTION=1
@@ -534,6 +544,9 @@ if [ "${use_hdr}" = "1" ]; then
 fi
 
 cmd=("$@")
+if [ "${use_hud}" = "1" ] && command -v mangohud >/dev/null 2>&1; then
+	cmd=(mangohud "${cmd[@]}")
+fi
 if [ "${use_prime}" = "1" ] && command -v prime-run >/dev/null 2>&1; then
 	# Use prime-run only when multiple GPUs are present (hybrid Optimus mode)
 	if [ "$(ls -1 /dev/dri/renderD* 2>/dev/null | wc -l)" -gt 1 ]; then
@@ -915,7 +928,7 @@ export_archx_snapshot(){
 	uname -a > "${out_dir}/system-info.txt" 2>/dev/null || true
 	cat /proc/cmdline >> "${out_dir}/system-info.txt" 2>/dev/null || true
 
-	for cfg in /etc/tcc/settings /etc/scx_loader/config.toml /etc/scx_loader.toml /etc/gamemode.ini /etc/mkinitcpio.conf /etc/fstab /etc/pacman.conf; do
+	for cfg in /etc/tcc/settings /etc/tcc/profiles /etc/scx_loader/config.toml /etc/scx_loader.toml /etc/gamemode.ini /etc/mkinitcpio.conf /etc/fstab /etc/pacman.conf /etc/NetworkManager/conf.d/10-archx-wifi-powersave.conf; do
 		if [ -f "${cfg}" ]; then
 			cp -f "${cfg}" "${out_dir}/$(basename "${cfg}")" 2>/dev/null || true
 		fi
@@ -1159,6 +1172,12 @@ configure_wifi_fr_iwd(){
 wifi.backend=iwd
 EOF
 
+	# Disable aggressive Wi-Fi power saving to prevent latency spikes / SSH & gaming jitter
+	cat << 'EOF' > "${target_root}/etc/NetworkManager/conf.d/10-archx-wifi-powersave.conf"
+[connection]
+wifi.powersave = 2
+EOF
+
 	if [ -n "${target_root}" ]; then
 		arch-chroot "${target_root}" systemctl enable iwd.service 2>/dev/null || true
 		arch-chroot "${target_root}" systemctl disable wpa_supplicant.service 2>/dev/null || true
@@ -1279,6 +1298,19 @@ install_cachy_update_and_replacements(){
 	fi
 }
 
+configure_desktop_env_vars(){
+	local target_root="${1:-}"
+	local has_nvidia="${2:-0}"
+	mkdir -p "${target_root}/etc"
+	touch "${target_root}/etc/environment"
+	sed -i '/^ELECTRON_OZONE_PLATFORM_HINT=/d' "${target_root}/etc/environment" 2>/dev/null || true
+	echo 'ELECTRON_OZONE_PLATFORM_HINT=auto' >> "${target_root}/etc/environment"
+	if [ "${has_nvidia}" = "1" ]; then
+		sed -i '/^NVD_BACKEND=/d' "${target_root}/etc/environment" 2>/dev/null || true
+		echo 'NVD_BACKEND=direct' >> "${target_root}/etc/environment"
+	fi
+}
+
 configure_nvidia_unlimited_shader_cache(){
 	local target_root="${1:-}"
 	mkdir -p "${target_root}/etc"
@@ -1294,6 +1326,7 @@ EOF
 			sed -i 's/^__GL_SHADER_DISK_CACHE_SIZE=.*/__GL_SHADER_DISK_CACHE_SIZE=1000000000000/' "${env_file}" 2>/dev/null || true
 		fi
 	done
+	configure_desktop_env_vars "${target_root}" "1"
 }
 
 configure_fastfetch_bashrc(){
@@ -1462,7 +1495,30 @@ EOF
 		[ -f /etc/tcc/settings ] && /usr/local/bin/archx-tcc-configure || true
 	fi
 
-	# 2. Delayed TUXEDO Control Center tray autostart (sleep 5s) to ensure reliable startup
+	# 2. Deterministic TUXEDO Control Center tray launcher (waits for tccd D-Bus readiness before starting tray)
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-tcc-tray"
+#!/bin/bash
+# Wait for tccd D-Bus service readiness (up to 20s) to avoid race conditions at boot/first-login
+if command -v gdbus >/dev/null 2>&1; then
+	for _ in $(seq 1 20); do
+		if gdbus call --system --dest com.tuxedocomputers.tccd \
+			--object-path /com/tuxedocomputers/tccd \
+			--method com.tuxedocomputers.tccd.GetProfilesJSON >/dev/null 2>&1; then
+			break
+		fi
+		sleep 1
+	done
+fi
+# Brief pause so desktop StatusNotifier / AppIndicator tray watcher is ready
+sleep 2
+if [ -x /usr/bin/tuxedo-control-center ]; then
+	exec /usr/bin/tuxedo-control-center --tray
+elif [ -x /opt/tuxedo-control-center/tuxedo-control-center ]; then
+	exec /opt/tuxedo-control-center/tuxedo-control-center --tray
+fi
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-tcc-tray"
+
 	local tcc_desktop_name="tuxedo-control-center-tray.desktop"
 	local tcc_src=""
 	for candidate in "${target_root}"/etc/xdg/autostart/*tuxedo*.desktop "${target_root}"/etc/xdg/autostart/*tcc*.desktop; do
@@ -1473,11 +1529,6 @@ EOF
 		fi
 	done
 
-	local tcc_bin="/usr/bin/tuxedo-control-center"
-	if [ ! -x "${target_root}${tcc_bin}" ] && [ -x "${target_root}/opt/tuxedo-control-center/tuxedo-control-center" ]; then
-		tcc_bin="/opt/tuxedo-control-center/tuxedo-control-center"
-	fi
-
 	local dirs=("${target_root}/etc/skel/.config/autostart")
 	[ -n "${target_user}" ] && dirs+=("${target_root}/home/${target_user}/.config/autostart")
 
@@ -1485,13 +1536,13 @@ EOF
 		mkdir -p "${adir}"
 		if [ -n "${tcc_src}" ]; then
 			cp -f "${tcc_src}" "${adir}/${tcc_desktop_name}"
-			sed -i "s|^Exec=.*|Exec=sh -c \"sleep 5 \&\& ${tcc_bin} --tray\"|" "${adir}/${tcc_desktop_name}"
+			sed -i 's|^Exec=.*|Exec=/usr/local/bin/archx-tcc-tray|' "${adir}/${tcc_desktop_name}"
 		else
-			cat << EOF > "${adir}/${tcc_desktop_name}"
+			cat << 'EOF' > "${adir}/${tcc_desktop_name}"
 [Desktop Entry]
 Name=TUXEDO Control Center
 Comment=Tray icon for TUXEDO Control Center
-Exec=sh -c "sleep 5 && ${tcc_bin} --tray"
+Exec=/usr/local/bin/archx-tcc-tray
 Terminal=false
 Type=Application
 Icon=tuxedo-control-center
@@ -1843,6 +1894,176 @@ configure_secure_boot_sbctl(){
 }
 
 # ------------------------------------------------------------------------------
+# Optional CachyOS Easy Anti-Cheat Linux v2 Kernel (linux-cachyos-eac)
+# ------------------------------------------------------------------------------
+configure_cachyos_eac_v2(){
+	echo "=== Configuration CachyOS Easy Anti-Cheat Linux v2 (linux-cachyos-eac) ==="
+	if ! grep -q '^\[cachyos' /etc/pacman.conf 2>/dev/null; then
+		echo "ERREUR : Les dépôts CachyOS ne sont pas activés dans /etc/pacman.conf."
+		echo "Activez d'abord le dépôt CachyOS depuis le menu CachyOS avant d'installer linux-cachyos-eac."
+		return 1
+	fi
+
+	echo ""
+	echo "Vérification des prérequis matériels EAC Linux v2 :"
+	if [ -c /dev/tpmrm0 ]; then
+		echo "  [ OK ] TPM 2.0 détecté (/dev/tpmrm0)"
+	else
+		echo "  [WARN] TPM 2.0 (/dev/tpmrm0) non détecté — activez fTPM/PTT dans le BIOS."
+	fi
+	if [ -d /sys/kernel/iommu_groups ] && [ -n "$(ls -A /sys/kernel/iommu_groups 2>/dev/null)" ]; then
+		echo "  [ OK ] IOMMU actif (/sys/kernel/iommu_groups)"
+	else
+		echo "  [WARN] IOMMU inactif — activez VT-d / AMD-Vi dans le BIOS et ajoutez intel_iommu=on / amd_iommu=on."
+	fi
+	if command -v sbctl >/dev/null 2>&1 && sbctl status 2>/dev/null | grep -qiE "Secure Boot:.*Enabled"; then
+		echo "  [ OK ] Secure Boot actif"
+	else
+		echo "  [WARN] Secure Boot inactif — EAC v2 requiert un noyau signé avec Secure Boot activé."
+	fi
+	echo ""
+
+	local eac_pkgs=(linux-cachyos-eac linux-cachyos-eac-headers)
+	if lspci 2>/dev/null | grep -iq "NVIDIA"; then
+		if pacman -Si linux-cachyos-eac-nvidia-open &>/dev/null; then
+			eac_pkgs+=(linux-cachyos-eac-nvidia-open)
+		fi
+	fi
+	if pacman -Si eac-status &>/dev/null; then
+		eac_pkgs+=(eac-status)
+	fi
+
+	echo "Installation des paquets : ${eac_pkgs[*]}..."
+	pacman -Sy --needed --noconfirm "${eac_pkgs[@]}" || {
+		echo "ERREUR : Impossible d'installer linux-cachyos-eac (vérifiez que le paquet existe dans vos dépôts CachyOS actifs)."
+		return 1
+	}
+
+	if [ -f /boot/grub/grub.cfg ]; then
+		echo "Mise à jour de GRUB..."
+		grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
+	fi
+	if [ -x /usr/local/bin/archx-refind-sync-icons ]; then
+		/usr/local/bin/archx-refind-sync-icons 2>/dev/null || true
+	fi
+	if command -v sbctl >/dev/null 2>&1 && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
+		echo "Signature du noyau EAC avec sbctl..."
+		sbctl sign -s /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
+	fi
+	if command -v eac-status >/dev/null 2>&1; then
+		echo ""
+		echo "Diagnostic eac-status :"
+		eac-status || true
+	fi
+	echo ""
+	echo "Note : Redémarrez sur le noyau linux-cachyos-eac avec Secure Boot + TPM2 + IOMMU activés pour utiliser EAC Linux v2."
+	return 0
+}
+
+# ------------------------------------------------------------------------------
+# Live ISO Rescue Chroot Helper (archx --chroot — Auto Btrfs @ / LUKS / ESP)
+# ------------------------------------------------------------------------------
+launch_rescue_chroot(){
+	check_uefi_mode
+	local live_disk
+	live_disk=$(get_live_usb_disk)
+
+	local items options=()
+	items=$(lsblk -p -n -l -o NAME,TYPE,SIZE,FSTYPE,LABEL,PARTLABEL -e 7,11 2>/dev/null | awk '$2=="part" || $2=="crypt"')
+	local IFS_ORIG="${IFS}"
+	IFS=$'\n'
+	for line in ${items}; do
+		local p_name p_parent p_rest
+		p_name=$(echo "${line}" | awk '{print $1}')
+		p_parent=$(get_parent_disk "${p_name}")
+		if [ -n "${live_disk}" ] && [ "${p_parent}" = "${live_disk}" ]; then
+			continue
+		fi
+		p_rest=$(echo "${line}" | awk '{$1=""; sub(/^ +/, ""); print}')
+		options+=("${p_name}" "${p_rest}")
+	done
+	IFS="${IFS_ORIG}"
+
+	if [ "${#options[@]}" -eq 0 ]; then
+		dialog --backtitle "${apptitle}" --title "${txtchrootmenu:-Chroot Rescue}" \
+			--msgbox "${txtnopartsavail:-No partition available.}" 0 0
+		return 1
+	fi
+
+	local chosen_root
+	chosen_root=$(dialog --backtitle "${apptitle}" --title "${txtchrootmenu:-Chroot Rescue}" \
+		--menu "${txtchrootprompt:-Select the Arch Linux ROOT partition to mount into /mnt:}" 0 0 0 \
+		"${options[@]}" 3>&1 1>&2 2>&3)
+	[ "$?" != "0" ] || [ -z "${chosen_root}" ] && return 1
+
+	clear
+	umount -R /mnt 2>/dev/null || true
+
+	local target_dev="${chosen_root}"
+	local opened_luks=0
+	local fstype
+	fstype=$(blkid -s TYPE -o value "${target_dev}" 2>/dev/null || true)
+	if [ "${fstype}" = "crypto_LUKS" ]; then
+		echo "Déverrouillage de la partition LUKS ${target_dev} -> /dev/mapper/archx_rescue..."
+		cryptsetup open "${target_dev}" archx_rescue || { pressanykey; return 1; }
+		target_dev="/dev/mapper/archx_rescue"
+		opened_luks=1
+		fstype=$(blkid -s TYPE -o value "${target_dev}" 2>/dev/null || true)
+	fi
+
+	mkdir -p /mnt
+	if [ "${fstype}" = "btrfs" ]; then
+		echo "Montage Btrfs (${target_dev}) — détection du sous-volume @..."
+		if mount -o subvol=@ "${target_dev}" /mnt 2>/dev/null; then
+			echo "  -> Sous-volume @ monté sur /mnt."
+		else
+			mount "${target_dev}" /mnt || { echo "ERREUR : Échec du montage de ${target_dev}."; pressanykey; return 1; }
+		fi
+	else
+		mount "${target_dev}" /mnt || { echo "ERREUR : Échec du montage de ${target_dev}."; pressanykey; return 1; }
+	fi
+
+	# Auto-mount /boot (and /home or other subvolumes) from the installed system's /etc/fstab
+	if [ -f /mnt/etc/fstab ]; then
+		local esp_spec
+		esp_spec=$(awk '$2=="/boot" || $2=="/efi" {print $1; exit}' /mnt/etc/fstab 2>/dev/null || true)
+		local esp_mp
+		esp_mp=$(awk '$2=="/boot" || $2=="/efi" {print $2; exit}' /mnt/etc/fstab 2>/dev/null || true)
+		if [ -n "${esp_spec}" ] && [ -n "${esp_mp}" ]; then
+			mkdir -p "/mnt${esp_mp}"
+			if mount "${esp_spec}" "/mnt${esp_mp}" 2>/dev/null; then
+				echo "  -> Partition EFI (${esp_spec}) montée automatiquement sur /mnt${esp_mp}."
+			fi
+		fi
+	fi
+
+	echo ""
+	echo "=============================================================================="
+	echo " ARCHX RESCUE CHROOT (/mnt -> ${target_dev})"
+	echo "=============================================================================="
+	echo " Commandes de dépannage utiles :"
+	echo "   • mkinitcpio -P                           (régénérer les initramfs)"
+	echo "   • efibootmgr -v                           (vérifier BootOrder UEFI)"
+	echo "   • refind-install                          (réinstaller rEFInd)"
+	echo "   • grub-mkconfig -o /boot/grub/grub.cfg    (régénérer GRUB)"
+	echo "   • pacman -Syu                             (mettre à jour les paquets)"
+	echo " Tapez 'exit' (ou Ctrl+D) pour quitter et démonter /mnt proprement."
+	echo "=============================================================================="
+	echo ""
+	arch-chroot /mnt || true
+
+	echo ""
+	echo "Démontage propre de /mnt..."
+	umount -R /mnt 2>/dev/null || true
+	if [ "${opened_luks}" = "1" ]; then
+		cryptsetup close archx_rescue 2>/dev/null || true
+	fi
+	echo "Chroot terminé et démonté."
+	pressanykey
+	return 0
+}
+
+# ------------------------------------------------------------------------------
 # Virtualization (QEMU/KVM + Virt-Manager + swtpm) & Podman ONLY + NVIDIA CDI
 # ------------------------------------------------------------------------------
 install_kvm_libvirt_suite(){
@@ -1888,7 +2109,11 @@ install_kvm_libvirt_suite(){
 		echo 'firewall_backend = "iptables"' > "${target_root}/etc/libvirt/network.conf"
 	fi
 
-	# 2. QEMU bridge helper permissions (required for virt-manager, cockpit-machines & gnome-boxes)
+	# 2. QEMU bridge helper permissions & Btrfs NoCOW attribute on VM images directory
+	mkdir -p "${target_root}/var/lib/libvirt/images"
+	if [ "$(stat -f -c '%T' "${target_root}/var/lib/libvirt/images" 2>/dev/null || true)" = "btrfs" ]; then
+		chattr +C "${target_root}/var/lib/libvirt/images" 2>/dev/null || true
+	fi
 	cat << 'EOF' > "${target_root}/etc/qemu/bridge.conf"
 allow virbr0
 allow br0
@@ -2242,6 +2467,9 @@ run_archx_diagnostics(){
 	else
 		printf " %b IPv6 Sysctl : all=%s, lo=%s\n" "${c_info}" "${ipv6_all}" "${ipv6_lo}"
 	fi
+	if [ -f /etc/NetworkManager/conf.d/10-archx-wifi-powersave.conf ]; then
+		printf " %b Wi-Fi Power Save : désactivé (wifi.powersave = 2, latence stable)\n" "${c_ok}"
+	fi
 	if [ -f /etc/NetworkManager/conf.d/00-dnsmasq.conf ] && grep -q '127\.0\.0\.1' /etc/resolv.conf 2>/dev/null; then
 		printf " %b Cache DNS local (dnsmasq/NM) : actif sur 127.0.0.1 (cache=10000, virbr0 isolé)\n" "${c_ok}"
 	else
@@ -2291,8 +2519,19 @@ run_archx_diagnostics(){
 		local nv_info
 		nv_info=$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n 1)
 		printf " %b GPU NVIDIA : %s\n" "${c_ok}" "${nv_info}"
+		if systemctl is-active --quiet nvidia-powerd.service 2>/dev/null; then
+			printf " %b NVIDIA Dynamic Boost (nvidia-powerd) : actif\n" "${c_ok}"
+		else
+			printf " %b NVIDIA Dynamic Boost (nvidia-powerd) : inactif\n" "${c_info}"
+		fi
 	else
 		printf " %b nvidia-smi indisponible ou GPU NVIDIA non actif\n" "${c_warn}"
+	fi
+	if grep -q '^ELECTRON_OZONE_PLATFORM_HINT=auto' /etc/environment 2>/dev/null; then
+		printf " %b Wayland Electron natif : ELECTRON_OZONE_PLATFORM_HINT=auto actif\n" "${c_ok}"
+	fi
+	if grep -q '^NVD_BACKEND=direct' /etc/environment 2>/dev/null; then
+		printf " %b Décodage vidéo VA-API NVIDIA : NVD_BACKEND=direct actif\n" "${c_ok}"
 	fi
 	if [ -f /etc/cdi/nvidia.yaml ]; then
 		printf " %b Podman NVIDIA CDI : /etc/cdi/nvidia.yaml présent\n" "${c_ok}"
@@ -2310,6 +2549,13 @@ run_archx_diagnostics(){
 		printf " %b Libvirt Bridge NAT : virbr0 actif\n" "${c_ok}"
 	else
 		printf " %b Libvirt Bridge NAT : virbr0 inactif\n" "${c_warn}"
+	fi
+	if [ -d /var/lib/libvirt/images ] && [ "$(stat -f -c '%T' /var/lib/libvirt/images 2>/dev/null || true)" = "btrfs" ]; then
+		if lsattr -d /var/lib/libvirt/images 2>/dev/null | awk '{print $1}' | grep -q 'C'; then
+			printf " %b Btrfs VM Images (/var/lib/libvirt/images) : NoCOW (+C) actif\n" "${c_ok}"
+		else
+			printf " %b Btrfs VM Images (/var/lib/libvirt/images) : CoW actif (chattr +C recommandé)\n" "${c_info}"
+		fi
 	fi
 	if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
 		printf " %b Cockpit Web UI : actif (https://localhost:9090)\n" "${c_ok}"
@@ -2385,6 +2631,22 @@ run_archx_diagnostics(){
 	fi
 	if [ -f /etc/pacman.d/hooks/95-archx-refind-icons.hook ]; then
 		printf " %b Hooks Pacman rEFInd : icône os_arch.png & upgrade EFI actifs\n" "${c_ok}"
+	fi
+	if [ -f /boot/EFI/BOOT/BOOTX64.EFI ]; then
+		printf " %b Fallback UEFI : /boot/EFI/BOOT/BOOTX64.EFI présent\n" "${c_ok}"
+	else
+		printf " %b Fallback UEFI : /boot/EFI/BOOT/BOOTX64.EFI absent\n" "${c_info}"
+	fi
+	if command -v efibootmgr >/dev/null 2>&1 && [ -d /sys/firmware/efi/efivars ]; then
+		local efi_cur efi_ord efi_first
+		efi_cur=$(efibootmgr 2>/dev/null | sed -nE 's/^BootCurrent:[[:space:]]*([0-9A-Fa-f]{4}).*/\1/p' | head -n 1)
+		efi_ord=$(efibootmgr 2>/dev/null | sed -nE 's/^BootOrder:[[:space:]]*([0-9A-Fa-f,]+).*/\1/p' | head -n 1)
+		efi_first="${efi_ord%%,*}"
+		if [ -n "${efi_cur}" ] && [ "${efi_cur,,}" = "${efi_first,,}" ]; then
+			printf " %b UEFI NVRAM : BootCurrent=%s en tête de BootOrder (%s)\n" "${c_ok}" "${efi_cur}" "${efi_ord}"
+		elif [ -n "${efi_cur}" ]; then
+			printf " %b UEFI NVRAM : BootCurrent=%s (BootOrder=%s)\n" "${c_info}" "${efi_cur}" "${efi_ord:-?}"
+		fi
 	fi
 
 	echo "=============================================================================="

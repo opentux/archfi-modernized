@@ -1137,7 +1137,11 @@ EOF
 *               soft    nice            -20
 EOF
 	echo "ntsync" > /mnt/etc/modules-load.d/ntsync.conf
-	configure_nvidia_unlimited_shader_cache "/mnt"
+	if [ "${has_nvidia_gpu}" = "1" ]; then
+		configure_nvidia_unlimited_shader_cache "/mnt"
+	else
+		configure_desktop_env_vars "/mnt" "0"
+	fi
 	configure_gaming_extras "/mnt" "${target_user}"
 
 	# TUXEDO Power Management & Custom TCC Defaults (Reduced capacity, OS backlight, delayed tray)

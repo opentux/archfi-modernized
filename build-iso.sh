@@ -157,6 +157,7 @@ cat << 'EOF' > "${AIROOTFS}/etc/motd"
     • archx --stellaris-plasma    -> Full Auto TUXEDO Stellaris (KDE Plasma 6)
     • archx --stellaris-cinnamon  -> Full Auto TUXEDO Stellaris (Cinnamon Wayland)
     • archx --stellaris-cosmic    -> Full Auto TUXEDO Stellaris (COSMIC Wayland)
+    • archx --chroot              -> Mode secours (monter Arch Btrfs/LUKS/ESP & chroot)
     • iwctl                       -> Connexion Wi-Fi manuelle si besoin
 ================================================================================
 
