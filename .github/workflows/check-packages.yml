@@ -18,7 +18,12 @@ jobs:
 
       - name: Enable multilib & CachyOS repositories
         run: |
-          sed -i '/^#\[multilib\]/{s/^#//;n;s/^#//}' /etc/pacman.conf
+          if grep -q '^#\[multilib\]' /etc/pacman.conf; then
+            sed -i '/^#\[multilib\]/{s/^#//;n;s/^#[[:space:]]*//}' /etc/pacman.conf
+          elif ! grep -q '^\[multilib\]' /etc/pacman.conf; then
+            printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+          fi
+          grep -A 1 '^\[multilib\]' /etc/pacman.conf
           sed -i 's/^#*Architecture\s*=.*/Architecture = auto x86_64 x86_64_v3/' /etc/pacman.conf
           cat << 'EOF' > /etc/pacman.d/cachyos-mirrorlist
           Server = https://mirror.cachyos.org/repo/x86_64/$repo
