@@ -55,7 +55,7 @@ En mode Full-Auto (ou via `sudo ./archx --install`), `archx` est installé globa
 
 ```bash
 sudo archx                  # Ouvre directement le menu Post-Installation & Maintenance
-sudo archx --check          # Diagnostic complet [OK]/[WARN] (CachyOS, ZRAM, adios, BBR, Wi-Fi, scx, thermald, DKMS, GPU/CDI/powerd, virbr0/NoCOW, UFW, UEFI BootOrder/fallback, sbctl...)
+sudo archx --check          # Diagnostic complet [OK]/[WARN] (CachyOS, ZRAM, adios, BBR, Wi-Fi, scx, thermald, DKMS, GPU/CDI/powerd, PipeWire, Chromium Wayland, virbr0/NoCOW, UFW, UEFI BootOrder/fallback, .pacnew...)
 sudo archx --chroot         # Mode secours sur ISO Live : monte un Arch existant (Btrfs @ / LUKS / ESP) et ouvre arch-chroot /mnt
 sudo archx --snapshot-pkglist [dossier]  # Exporte les listes de paquets (repo/AUR/Flatpak) et fichiers de conf clés (/etc/tcc/settings, /etc/tcc/profiles, scx, gamemode...)
 sudo archx --update         # Met à jour archx depuis GitHub (master) — pratique sur la clé Live en RAM sans reconstruire l'ISO
@@ -167,9 +167,9 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 - **ZRAM (`lz4`)** : `zram-generator` (`zram-size = ram`, `lz4`, `swap-priority = 100`) + `vm.swappiness = 180`, `vm.page-cluster = 0`.
 - **I/O, CPU & Thermique** : udev `adios` sur NVMe/SSD (`bfq` sur HDD), `fstrim.timer`, `thermald` (Intel Dynamic Tuning auto-activé sur CPU Intel), `scx_loader.service` (`/etc/scx_loader/config.toml` sur `scx_bpfland` Auto + règle Polkit `wheel` pour bascule automatique vers **`scx_lavd`** en jeu via GameMode), `ananicy-cpp` + règles CachyOS, `earlyoom` (anti-freeze, avec masquage propre de `systemd-oomd`).
 - **Initramfs & Plymouth** : `mkinitcpio` v40+ (`base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block [sd-encrypt] filesystems fsck`), compression `lz4 -1`, thème Plymouth `spinner`.
-- **Réseau & Sécurité** : NetworkManager + backend `iwd` + `WIRELESS_REGDOM="FR"` + `wifi.powersave = 2` (latence stable), cache DNS local `dnsmasq` sur `127.0.0.1` (`1.1.1.1`/`9.9.9.9`, `except-interface=virbr0`), TCP `BBR` + `fq`, IPv6 réseau désactivé via sysctl (`lo=0` préservé pour Podman/Cockpit/libvirt), pare-feu **UFW** (`deny incoming`, ports mDNS, KDEConnect/GSConnect, LocalSend, Cockpit `9090/tcp` et bridge `virbr0`).
-- **Maintenance** : `MAKEFLAGS="-j$(nproc)"`, `journald` plafonné à `200M`, `paccache.timer`, `smartd` + `nvme-cli` + `fwupd`.
-- **Secure Boot UEFI (`sbctl`) & EAC Linux v2** : optionnels depuis `archx --post` (vérification Setup Mode, `create-keys`, `enroll-keys --microsoft`, signature auto + hook Pacman, et installation optionnelle de `linux-cachyos-eac` + vérification TPM2/IOMMU/Secure Boot).
+- **Réseau & Sécurité** : NetworkManager + backend `iwd` + `WIRELESS_REGDOM="FR"` + `wifi.powersave = 2` (latence stable), cache DNS local `dnsmasq` sur `127.0.0.1` (`1.1.1.1`/`9.9.9.9`, `except-interface=virbr0`), TCP `BBR` + `fq` + buffers fibre 16 Mo & `tcp_mtu_probing`, IPv6 réseau désactivé via sysctl (`lo=0` préservé pour Podman/Cockpit/libvirt), pare-feu **UFW** (`deny incoming`, ports mDNS, KDEConnect/GSConnect, LocalSend, Cockpit `9090/tcp` et bridge `virbr0`).
+- **Maintenance** : `MAKEFLAGS="-j$(nproc)"`, `journald` plafonné à `200M`, `paccache.timer`, `smartd` + `nvme-cli` + `fwupd`, détection des fichiers `.pacnew`/`.pacsave` dans `archx --check`.
+- **Secure Boot UEFI (`sbctl`) & EAC Linux v2** : optionnels depuis `archx --post` (vérification Setup Mode, `create-keys`, `enroll-keys --microsoft`, signature auto + hook Pacman sans toucher à la signature officielle EAC, et installation optionnelle de `linux-cachyos-eac` piloté via `eac-setup` / `sudo eac-setup boot`).
 
 </details>
 
@@ -179,7 +179,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 - **Gaming** : `cachyos-gaming-meta`, `cachyos-gaming-applications`, `wine-cachyos`, `proton-cachyos-native`, `proton-cachyos-slr`, `umu-launcher`, `steam` (+ `steam_dev.cfg` Download Booster), `lutris`, `heroic-games-launcher`, `Bottles` (Flatpak), `lsfg-vk` (Lossless Scaling Vulkan — d'office en Full-Auto, en option en manuel), `xpadneo-dkms`, `gamescope`, `gamemode` (`/etc/gamemode.ini` → `/usr/local/bin/archx-gamemode-hook` : bascule auto **`scx_lavd` + profil TCC `Custom-Perf`** + notification bureau, compatible tous bureaux), `mangohud`, `goverlay`, module `ntsync`, limites `99-gaming.conf` et cache shaders NVIDIA illimité (`__GL_SHADER_DISK_CACHE_SIZE=1000000000000`).
 - **Wrapper de lancement `archx-game`** (`/usr/local/bin/archx-game`) : simplifie les options Steam (`archx-game %command%` pour `gamemoderun` + `prime-run` auto + `PROTON_ENABLE_WAYLAND=1` + `PROTON_ENABLE_NGX_UPDATER=1`, et options `--dlss4` pour forcer le modèle Transformer DLSS 4 / Preset K, `--smooth` pour **NVIDIA Smooth Motion** `NVPRESENT_ENABLE_SMOOTH_MOTION=1`, `--hdr` pour **HDR Wayland**, `--hud` pour MangoHud, `--x11`).
 - **Outils GUI CachyOS** : `cachyos-packageinstaller` (+ `paru`, `fuse2`, `fuse3`, `squashfuse`), `cachy-update`, `cachyos-kernel-manager`, `cachyos-sysctl-manager`, `cachyos-hello`, `scx-manager`.
-- **Audio & Polices** : PipeWire complet (`pipewire-pulse`, `pipewire-alsa`, `pipewire-jack`, `wireplumber`), **EasyEffects** (`lsp-plugins`, `rnnoise` anti-bruit micro) + **Bluetooth LDAC HQ** (`51-archx-bluez-hq.conf`), codecs FFmpeg/GStreamer/AV1/x264/x265, polices complètes (`adwaita-fonts`, Noto + CJK + Emoji, Fira Code, JetBrains Mono, Liberation, DejaVu, Roboto, Ubuntu).
+- **Audio, Navigateurs Wayland & Polices** : PipeWire complet (`pipewire-pulse`, `pipewire-alsa`, `pipewire-jack`, `wireplumber`, horloge multi-fréquences `44.1-96 kHz` & `min-quantum=256` dans `10-archx-audio.conf`), **EasyEffects** (`lsp-plugins`, `rnnoise` anti-bruit micro) + **Bluetooth LDAC HQ** (`51-archx-bluez-hq.conf`), flags Wayland natifs (`--ozone-platform-hint=auto`) préconfigurés pour Chrome & Vivaldi (`~/.config/*-flags.conf`), codecs FFmpeg/GStreamer/AV1/x264/x265, polices complètes (`adwaita-fonts`, Noto + CJK + Emoji, Fira Code, JetBrains Mono, Liberation, DejaVu, Roboto, Ubuntu).
 
 </details>
 

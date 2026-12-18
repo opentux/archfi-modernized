@@ -404,6 +404,11 @@ EOF
 	cat << 'EOF' > "${target_root}/etc/sysctl.d/99-network-bbr.conf"
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 87380 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_mtu_probing = 1
 EOF
 	if [ -z "${target_root}" ]; then
 		sysctl -p /etc/sysctl.d/99-splitlock.conf 2>/dev/null || true
@@ -797,7 +802,14 @@ configure_audio_easyeffects_bt(){
 		pacman -S --needed --noconfirm rnnoise 2>/dev/null || true
 	fi
 
-	mkdir -p "${target_root}/etc/wireplumber/wireplumber.conf.d"
+	mkdir -p "${target_root}/etc/pipewire/pipewire.conf.d" "${target_root}/etc/wireplumber/wireplumber.conf.d"
+	cat << 'EOF' > "${target_root}/etc/pipewire/pipewire.conf.d/10-archx-audio.conf"
+# Native multi-rate clock (avoid unnecessary 44.1/48/96 kHz resampling) & crackle-free gaming min-quantum
+context.properties = {
+    default.clock.allowed-rates = [ 44100 48000 88200 96000 ]
+    default.clock.min-quantum   = 256
+}
+EOF
 	cat << 'EOF' > "${target_root}/etc/wireplumber/wireplumber.conf.d/51-archx-bluez-hq.conf"
 # Force high-quality LDAC (990kbps) on compatible Bluetooth audio devices
 monitor.bluez.rules = [
@@ -1298,6 +1310,44 @@ install_cachy_update_and_replacements(){
 	fi
 }
 
+configure_chromium_wayland_flags(){
+	local target_root="${1:-}"
+	local target_user="${2:-}"
+	local flag_files=("chrome-flags.conf" "vivaldi-flags.conf")
+
+	mkdir -p "${target_root}/etc/skel/.config"
+	for ff in "${flag_files[@]}"; do
+		local skel_f="${target_root}/etc/skel/.config/${ff}"
+		touch "${skel_f}"
+		grep -q -- '--ozone-platform-hint=' "${skel_f}" 2>/dev/null || echo '--ozone-platform-hint=auto' >> "${skel_f}"
+	done
+
+	local user_homes=()
+	if [ -n "${target_user}" ] && [ -d "${target_root}/home/${target_user}" ]; then
+		user_homes=("${target_root}/home/${target_user}")
+	else
+		for u_home in "${target_root}"/home/*; do
+			[ -d "${u_home}" ] && user_homes+=("${u_home}")
+		done
+	fi
+
+	for u_home in "${user_homes[@]}"; do
+		local u_name
+		u_name=$(basename "${u_home}")
+		mkdir -p "${u_home}/.config"
+		for ff in "${flag_files[@]}"; do
+			local uf="${u_home}/.config/${ff}"
+			touch "${uf}"
+			grep -q -- '--ozone-platform-hint=' "${uf}" 2>/dev/null || echo '--ozone-platform-hint=auto' >> "${uf}"
+			if [ -n "${target_root}" ]; then
+				arch-chroot "${target_root}" chown "${u_name}:${u_name}" "/home/${u_name}/.config/${ff}" 2>/dev/null || true
+			else
+				chown "${u_name}:${u_name}" "${uf}" 2>/dev/null || true
+			fi
+		done
+	done
+}
+
 configure_desktop_env_vars(){
 	local target_root="${1:-}"
 	local has_nvidia="${2:-0}"
@@ -1309,6 +1359,7 @@ configure_desktop_env_vars(){
 		sed -i '/^NVD_BACKEND=/d' "${target_root}/etc/environment" 2>/dev/null || true
 		echo 'NVD_BACKEND=direct' >> "${target_root}/etc/environment"
 	fi
+	configure_chromium_wayland_flags "${target_root}" ""
 }
 
 configure_nvidia_unlimited_shader_cache(){
@@ -1878,6 +1929,8 @@ configure_secure_boot_sbctl(){
 		/boot/EFI/GRUB/grubx64.efi
 	)
 	for bin in "${sign_targets[@]}" /boot/EFI/refind/drivers_x64/*.efi /boot/vmlinuz-*; do
+		# Preserve official CachyOS/Epic signature on linux-cachyos-eac (managed via eac-setup)
+		[[ "${bin}" == *linux-cachyos-eac* ]] && continue
 		if [ -f "${bin}" ]; then
 			echo "  -> sbctl sign -s ${bin}"
 			sbctl sign -s "${bin}" || true
@@ -1923,10 +1976,15 @@ configure_cachyos_eac_v2(){
 	fi
 	echo ""
 
-	local eac_pkgs=(linux-cachyos-eac linux-cachyos-eac-headers)
+	local eac_pkgs=(linux-cachyos-eac)
+	if pacman -Si linux-cachyos-eac-headers &>/dev/null; then
+		eac_pkgs+=(linux-cachyos-eac-headers)
+	fi
 	if lspci 2>/dev/null | grep -iq "NVIDIA"; then
 		if pacman -Si linux-cachyos-eac-nvidia-open &>/dev/null; then
 			eac_pkgs+=(linux-cachyos-eac-nvidia-open)
+		elif pacman -Si linux-cachyos-eac-nvidia &>/dev/null; then
+			eac_pkgs+=(linux-cachyos-eac-nvidia)
 		fi
 	fi
 	if pacman -Si eac-status &>/dev/null; then
@@ -1939,16 +1997,14 @@ configure_cachyos_eac_v2(){
 		return 1
 	}
 
-	if [ -f /boot/grub/grub.cfg ]; then
-		echo "Mise à jour de GRUB..."
-		grub-mkconfig -o /boot/grub/grub.cfg 2>/dev/null || true
-	fi
-	if [ -x /usr/local/bin/archx-refind-sync-icons ]; then
-		/usr/local/bin/archx-refind-sync-icons 2>/dev/null || true
-	fi
-	if command -v sbctl >/dev/null 2>&1 && [ -f /boot/vmlinuz-linux-cachyos-eac ]; then
-		echo "Signature du noyau EAC avec sbctl..."
-		sbctl sign -s /boot/vmlinuz-linux-cachyos-eac 2>/dev/null || true
+	# Do NOT re-sign linux-cachyos-eac with personal sbctl keys: EAC v2 requires the official CachyOS/Epic boot chain managed by eac-setup
+	if command -v eac-setup >/dev/null 2>&1; then
+		echo ""
+		echo "Exécution de l'assistant officiel CachyOS (eac-setup)..."
+		eac-setup || true
+	else
+		echo ""
+		echo "Note : 'eac-setup' (fourni par cachyos-settings) est introuvable. Mettez à jour cachyos-settings puis lancez 'sudo eac-setup'."
 	fi
 	if command -v eac-status >/dev/null 2>&1; then
 		echo ""
@@ -1956,7 +2012,9 @@ configure_cachyos_eac_v2(){
 		eac-status || true
 	fi
 	echo ""
-	echo "Note : Redémarrez sur le noyau linux-cachyos-eac avec Secure Boot + TPM2 + IOMMU activés pour utiliser EAC Linux v2."
+	echo "Note importante (Kernel Lockdown EAC v2) :"
+	echo "  • Les modules DKMS non signés (ex: tuxedo-drivers-dkms, xpadneo-dkms) ne chargent pas sous linux-cachyos-eac."
+	echo "  • Conservez votre noyau linux-cachyos au quotidien et utilisez 'sudo eac-setup boot' pour démarrer ponctuellement sur EAC v2."
 	return 0
 }
 
@@ -2621,13 +2679,28 @@ run_archx_diagnostics(){
 	if command -v eac-status >/dev/null 2>&1; then
 		printf " %b CachyOS EAC v2 : outil eac-status disponible\n" "${c_info}"
 	fi
+	if [ -f /etc/pipewire/pipewire.conf.d/10-archx-audio.conf ]; then
+		printf " %b Audio PipeWire : horloge multi-fréquences (44.1-96 kHz, min-quantum=256) active\n" "${c_ok}"
+	fi
 	if [ -f /etc/wireplumber/wireplumber.conf.d/51-archx-bluez-hq.conf ]; then
 		printf " %b Audio Bluetooth HD (LDAC hq) : configuré\n" "${c_ok}"
 	fi
 	local ai_user
 	ai_user=$(awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	if [ -n "${ai_user}" ] && [ -f "/home/${ai_user}/.config/chrome-flags.conf" ] && grep -q -- '--ozone-platform-hint=auto' "/home/${ai_user}/.config/chrome-flags.conf" 2>/dev/null; then
+		printf " %b Navigateurs Chromium Wayland : chrome-flags.conf & vivaldi-flags.conf actifs\n" "${c_ok}"
+	fi
 	if [ -n "${ai_user}" ] && [ -f "/home/${ai_user}/.config/containers/systemd/ollama.container" ]; then
 		printf " %b Lab IA Locale (Podman Quadlets) : Ollama + Open WebUI configurés pour %s\n" "${c_ok}" "${ai_user}"
+	fi
+	local pacnew_list pacnew_count
+	pacnew_list=$(find /etc -maxdepth 4 \( -name '*.pacnew' -o -name '*.pacsave' \) 2>/dev/null || true)
+	if [ -n "${pacnew_list}" ]; then
+		pacnew_count=$(echo "${pacnew_list}" | wc -l)
+		printf " %b Fichiers .pacnew/.pacsave en attente dans /etc (%s) — vérifiez avec 'sudo pacdiff' :\n" "${c_warn}" "${pacnew_count}"
+		echo "${pacnew_list}" | head -n 8 | sed 's/^/        • /'
+	else
+		printf " %b Fichiers .pacnew/.pacsave dans /etc : aucun en attente\n" "${c_ok}"
 	fi
 	if [ -f /etc/pacman.d/hooks/95-archx-refind-icons.hook ]; then
 		printf " %b Hooks Pacman rEFInd : icône os_arch.png & upgrade EFI actifs\n" "${c_ok}"

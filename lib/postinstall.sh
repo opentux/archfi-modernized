@@ -807,6 +807,9 @@ post_menu_apps(){
 		if [[ "${pacman_pkgs}" == *"fastfetch"* ]] || command -v fastfetch &>/dev/null; then
 			configure_fastfetch_bashrc ""
 		fi
+		if [[ "${pacman_pkgs}" == *"vivaldi"* ]] || [[ "${pacman_pkgs}" == *"google-chrome"* ]] || [[ "${aur_pkgs}" == *"google-chrome"* ]]; then
+			configure_chromium_wayland_flags "" ""
+		fi
 		pressanykey
 	fi
 }
