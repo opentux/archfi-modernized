@@ -20,6 +20,7 @@
 - [Comparatif des 4 profils Full-Auto (Wayland)](#comparatif-des-4-profils-full-auto-wayland)
 - [Stockage, Btrfs & Bootloaders UEFI](#stockage-btrfs--bootloaders-uefi)
 - [Presets & déploiement multi-machines](#presets--déploiement-multi-machines)
+- [Guide Gaming : `archx-game` (Steam, Lutris, Heroic)](#guide-gaming--archx-game-steam-lutris-heroic)
 - [Détails techniques (dépôts, noyau, gaming, virtu, TUXEDO)](#détails-techniques)
 - [Architecture du dépôt](#architecture-du-dépôt)
 - [Licence & Crédits](#licence--crédits)
@@ -56,6 +57,7 @@ En mode Full-Auto (ou via `sudo ./archx --install`), `archx` est installé globa
 ```bash
 sudo archx                  # Ouvre directement le menu Post-Installation & Maintenance
 sudo archx --check          # Diagnostic complet [OK]/[WARN] (CachyOS, ZRAM, adios, BBR, Wi-Fi, scx, thermald, DKMS, GPU/CDI/powerd, PipeWire, Chromium Wayland, virbr0/NoCOW, UFW, UEFI BootOrder/fallback, .pacnew...)
+archx-clean                 # Nettoyage complet : /var/cache/pacman/pkg/download-*, paccache -rk2/-ruk0, cache AUR (yay/paru), orphelins & Flatpaks inutilisés (alias: sudo archx --clean)
 sudo archx --chroot         # Mode secours sur ISO Live : monte un Arch existant (Btrfs @ / LUKS / ESP) et ouvre arch-chroot /mnt
 sudo archx --snapshot-pkglist [dossier]  # Exporte les listes de paquets (repo/AUR/Flatpak) et fichiers de conf clés (/etc/tcc/settings, /etc/tcc/profiles, scx, gamemode...)
 sudo archx --update         # Met à jour archx depuis GitHub (master) — pratique sur la clé Live en RAM sans reconstruire l'ISO
@@ -133,6 +135,52 @@ Variables principales :
 
 ---
 
+## Guide Gaming : `archx-game` (Steam, Lutris, Heroic)
+
+Installé automatiquement dans `/usr/local/bin/archx-game`, ce wrapper unifié évite de retenir et empiler des dizaines de variables d'environnement dans **Steam** (*Propriétés du jeu → Options de lancement*), **Lutris** ou **Heroic**.
+
+### Ce que `archx-game %command%` active automatiquement par défaut
+- **Wayland natif Proton** : `PROTON_ENABLE_WAYLAND=1` (latence réduite, gestion propre du 300 Hz / HiDPI).
+- **Mise à jour auto des DLL DLSS / NGX** : `PROTON_ENABLE_NGX_UPDATER=1`.
+- **Déchargement GPU hybride automatique** : enveloppe avec `prime-run` uniquement si plusieurs GPU sont détectés (`/dev/dri/renderD*` > 1).
+- **GameMode + profil CPU/Ventilation** : enveloppe avec `gamemoderun`, ce qui déclenche `/usr/local/bin/archx-gamemode-hook` → bascule automatique du scheduler **`scx_lavd` (gaming)** + profil TUXEDO Control Center **`Custom-Perf`** *(puis retour automatique sur `scx_bpfland` + profil secteur/batterie à la fermeture du jeu)*.
+
+### Toutes les options disponibles
+
+| Option | Effet technique | Quand l'utiliser |
+| :--- | :--- | :--- |
+| *(aucune)* | Wayland + NGX updater + `prime-run` auto + `gamemoderun` (`scx_lavd` + `Custom-Perf`) | **90 % des jeux modernes** |
+| `--dlss4` | `PROTON_DLSS_UPGRADE=1` + `DXVK_NVAPI_DRS_SETTINGS` *(force le dernier modèle Transformer DLSS 4 / Preset K pour SR & RR)* | Jeux compatibles DLSS sur RTX (surtout RTX 40/50) |
+| `--smooth` | `NVPRESENT_ENABLE_SMOOTH_MOTION=1` | Active **NVIDIA Smooth Motion** (génération de trames au niveau pilote sur RTX 40/50 pour les jeux sans Frame Gen natif) |
+| `--hdr` | `PROTON_ENABLE_HDR=1` + `DXVK_HDR=1` | Jeux HDR sur dalle HDR / Mini-LED Wayland |
+| `--fps <N>` | `DXVK_FRAME_RATE=<N>` + `VKD3D_FRAME_RATE=<N>` | Limite proprement les FPS (ex. `--fps 295` pour rester dans la plage VRR d'une dalle 300 Hz, ou `--fps 144` pour limiter chauffe/bruit) |
+| `--hud` | Enveloppe avec `mangohud` | Afficher l'overlay FPS / frametime / températures à la demande |
+| `--no-ntsync` | `PROTON_NO_NTSYNC=1` | Dépannage si un ancien jeu bloque avec `ntsync` *(actif par défaut dans `proton-cachyos`)* |
+| `--x11` | Désactive `PROTON_ENABLE_WAYLAND` *(fallback XWayland)* | Si un jeu ou un launcher tiers a un souci de souris / curseur / plein écran sous Wayland |
+| `--no-prime` | Ne rajoute pas `prime-run` | Utile si le PC est en mode dGPU-only (MUX Switch) ou si vous voulez forcer l'iGPU |
+| `--no-gamemode` | Ne rajoute pas `gamemoderun` | Pour tester sans basculer `scx_lavd` ni le profil `Custom-Perf` |
+| `-h` / `--help` | Affiche l'aide complète directement dans le terminal | Pense-bête rapide : `archx-game --help` |
+
+### Exemples prêts à copier-coller dans Steam
+
+```bash
+# 1. Usage standard recommandé (Wayland + GameMode + scx_lavd + Custom-Perf + PRIME)
+archx-game %command%
+
+# 2. Combo RTX 5090M / Mini-LED 300 Hz (DLSS 4 Transformer + Smooth Motion + HDR + cap VRR 295 FPS)
+archx-game --dlss4 --smooth --hdr --fps 295 %command%
+
+# 3. Jeu compétitif / contrôle températures (cap 144 FPS + overlay MangoHud)
+archx-game --fps 144 --hud %command%
+
+# 4. Dépannage vieux jeu récalcitrant (XWayland + sans NTSYNC)
+archx-game --x11 --no-ntsync %command%
+```
+
+> **Astuce Heroic / Lutris** : dans Heroic (*Paramètres du jeu → Avancé → Commande wrapper*), renseignez simplement `/usr/local/bin/archx-game` et ajoutez vos arguments (ex. `--dlss4 --hdr --fps 295`) dans le champ d'arguments du wrapper.
+
+---
+
 ## Détails techniques
 
 <details>
@@ -168,7 +216,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 - **I/O, CPU & Thermique** : udev `adios` sur NVMe/SSD (`bfq` sur HDD), `fstrim.timer`, `thermald` (Intel Dynamic Tuning auto-activé sur CPU Intel), `scx_loader.service` (`/etc/scx_loader/config.toml` sur `scx_bpfland` Auto + règle Polkit `wheel` pour bascule automatique vers **`scx_lavd`** en jeu via GameMode), `ananicy-cpp` + règles CachyOS, `earlyoom` (anti-freeze, avec masquage propre de `systemd-oomd`).
 - **Initramfs & Plymouth** : `mkinitcpio` v40+ (`base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block [sd-encrypt] filesystems fsck`), compression `lz4 -1`, thème Plymouth `spinner`.
 - **Réseau & Sécurité** : NetworkManager + backend `iwd` + `WIRELESS_REGDOM="FR"` + `wifi.powersave = 2` (latence stable), cache DNS local `dnsmasq` sur `127.0.0.1` (`1.1.1.1`/`9.9.9.9`, `except-interface=virbr0`), TCP `BBR` + `fq` + buffers fibre 16 Mo & `tcp_mtu_probing`, IPv6 réseau désactivé via sysctl (`lo=0` préservé pour Podman/Cockpit/libvirt), pare-feu **UFW** (`deny incoming`, ports mDNS, KDEConnect/GSConnect, LocalSend, Cockpit `9090/tcp` et bridge `virbr0`).
-- **Maintenance** : `MAKEFLAGS="-j$(nproc)"`, `journald` plafonné à `200M`, `paccache.timer`, `smartd` + `nvme-cli` + `fwupd`, détection des fichiers `.pacnew`/`.pacsave` dans `archx --check`.
+- **Maintenance, Boot & Builds AUR** : `makepkg.conf` optimisé (`MAKEFLAGS="-j$(nproc)"`, `PKGEXT='.pkg.tar'` sans recompression locale & `!debug` → builds AUR 3x–5x plus rapides), `DefaultTimeoutStopSec=10s` (extinction jamais bloquée 90 s), `NetworkManager-wait-online.service` désactivé (boot plus rapide), `journald` plafonné à `200M`, `paccache.timer` affiné (`-rk2` + `-ruk0` + purge `download-*`) + commande **`archx-clean`** (nettoyage complet Pacman/AUR/orphelins/Flatpak), `btrfs-scrub@-.timer` mensuel *(uniquement hors Mode Lab `nodatasum`)*, `smartd` + `nvme-cli` + `fwupd`, détection des fichiers `.pacnew`/`.pacsave` dans `archx --check`.
 - **Secure Boot UEFI (`sbctl`) & EAC Linux v2** : optionnels depuis `archx --post` (vérification Setup Mode, `create-keys`, `enroll-keys --microsoft`, signature auto + hook Pacman sans toucher à la signature officielle EAC, et installation optionnelle de `linux-cachyos-eac` piloté via `eac-setup` / `sudo eac-setup boot`).
 
 </details>
@@ -177,7 +225,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 <summary><strong>3. Stack Gaming CachyOS & Audio/Multimédia</strong></summary>
 
 - **Gaming** : `cachyos-gaming-meta`, `cachyos-gaming-applications`, `wine-cachyos`, `proton-cachyos-native`, `proton-cachyos-slr`, `umu-launcher`, `steam` (+ `steam_dev.cfg` Download Booster), `lutris`, `heroic-games-launcher`, `Bottles` (Flatpak), `lsfg-vk` (Lossless Scaling Vulkan — d'office en Full-Auto, en option en manuel), `xpadneo-dkms`, `gamescope`, `gamemode` (`/etc/gamemode.ini` → `/usr/local/bin/archx-gamemode-hook` : bascule auto **`scx_lavd` + profil TCC `Custom-Perf`** + notification bureau, compatible tous bureaux), `mangohud`, `goverlay`, module `ntsync`, limites `99-gaming.conf` et cache shaders NVIDIA illimité (`__GL_SHADER_DISK_CACHE_SIZE=1000000000000`).
-- **Wrapper de lancement `archx-game`** (`/usr/local/bin/archx-game`) : simplifie les options Steam (`archx-game %command%` pour `gamemoderun` + `prime-run` auto + `PROTON_ENABLE_WAYLAND=1` + `PROTON_ENABLE_NGX_UPDATER=1`, et options `--dlss4` pour forcer le modèle Transformer DLSS 4 / Preset K, `--smooth` pour **NVIDIA Smooth Motion** `NVPRESENT_ENABLE_SMOOTH_MOTION=1`, `--hdr` pour **HDR Wayland**, `--hud` pour MangoHud, `--x11`).
+- **Wrapper de lancement `archx-game`** (`/usr/local/bin/archx-game`) : voir le [Guide Gaming : `archx-game`](#guide-gaming--archx-game-steam-lutris-heroic) ci-dessus (`--dlss4`, `--smooth`, `--hdr`, `--fps <N>`, `--hud`, `--no-ntsync`, `--x11`, `--no-prime`, `--no-gamemode`).
 - **Outils GUI CachyOS** : `cachyos-packageinstaller` (+ `paru`, `fuse2`, `fuse3`, `squashfuse`), `cachy-update`, `cachyos-kernel-manager`, `cachyos-sysctl-manager`, `cachyos-hello`, `scx-manager`.
 - **Audio, Navigateurs Wayland & Polices** : PipeWire complet (`pipewire-pulse`, `pipewire-alsa`, `pipewire-jack`, `wireplumber`, horloge multi-fréquences `44.1-96 kHz` & `min-quantum=256` dans `10-archx-audio.conf`), **EasyEffects** (`lsp-plugins`, `rnnoise` anti-bruit micro) + **Bluetooth LDAC HQ** (`51-archx-bluez-hq.conf`), flags Wayland natifs (`--ozone-platform-hint=auto`) préconfigurés pour Chrome & Vivaldi (`~/.config/*-flags.conf`), codecs FFmpeg/GStreamer/AV1/x264/x265, polices complètes (`adwaita-fonts`, Noto + CJK + Emoji, Fira Code, JetBrains Mono, Liberation, DejaVu, Roboto, Ubuntu).
 
@@ -186,7 +234,7 @@ Conséquence directe : les paquets patchés et recompilés par CachyOS — notam
 <details>
 <summary><strong>4. Virtualisation KVM, VMware, Podman CDI & Cockpit</strong></summary>
 
-- **QEMU / KVM + Libvirt** : `qemu-full`, `libvirt`, `virt-manager`, `virt-viewer`, `edk2-ovmf`, `swtpm` (TPM 2.0), `libguestfs`, `iptables` (backend nft), `nftables`, bridge NAT `virbr0` garanti (`default.xml` + `archx-libvirt-net.service`), `net.ipv4.ip_forward = 1`, attribut Btrfs **NoCOW (`chattr +C`)** appliqué automatiquement sur `/var/lib/libvirt/images`.
+- **QEMU / KVM + Libvirt** : `qemu-full`, `libvirt`, `virt-manager`, `virt-viewer`, `virtiofsd` (partage dossiers hôte ↔ VM à vitesse native), `edk2-ovmf`, `swtpm` (TPM 2.0), `libguestfs`, `iptables` (backend nft), `nftables`, bridge NAT `virbr0` garanti (`default.xml` + `archx-libvirt-net.service`), `net.ipv4.ip_forward = 1`, attribut Btrfs **NoCOW (`chattr +C`)** appliqué automatiquement sur `/var/lib/libvirt/images`.
 - **VMware Workstation** : `vmware-keymaps`, `vmware-workstation`, `dkms` + services réseau & USB activés.
 - **Podman (sans Docker) + NVIDIA CDI** : `podman`, `podman-compose`, `buildah`, `skopeo`, `toolbox`, `distrobox`, `netavark`, `aardvark-dns`, `nvidia-container-toolkit`, `subuid`/`subgid` rootless, `/etc/cdi/nvidia.yaml` généré au 1er boot + hook Pacman (`--device nvidia.com/gpu=all`).
 - **Lab IA Locale (option Post-Install)** : déploiement en 1 clic de **Ollama** (`127.0.0.1:11434`) + **Open WebUI** (`127.0.0.1:3000`) via **Podman Quadlets rootless** (`~/.config/containers/systemd/*.container`) avec passthrough GPU `AddDevice=nvidia.com/gpu=all`.

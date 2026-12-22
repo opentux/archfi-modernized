@@ -44,6 +44,8 @@ post_menu_pacman(){
 		clear
 		optimize_pacman "/etc/pacman.conf"
 		optimize_makepkg ""
+		configure_pacman_maintenance ""
+		configure_fast_boot_shutdown ""
 		pacman -Sy
 		dialog --backtitle "${apptitle}" --title "OK" --msgbox "${txtpacmansuccess}" 0 0
 	fi

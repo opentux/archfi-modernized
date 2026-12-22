@@ -214,7 +214,132 @@ optimize_makepkg(){
 		else
 			echo 'MAKEFLAGS="-j$(nproc)"' >> "${mkconf}"
 		fi
+		# Skip pointless local re-compression for AUR builds (3-5x faster yay/paru installs)
+		if grep -q '^#*PKGEXT=' "${mkconf}"; then
+			sed -i "s|^#*PKGEXT=.*|PKGEXT='.pkg.tar'|" "${mkconf}"
+		else
+			echo "PKGEXT='.pkg.tar'" >> "${mkconf}"
+		fi
+		# Disable automatic -debug split package generation for local AUR builds
+		if grep -Eq '^OPTIONS=\([^)]*[[:space:]]debug([[:space:]]|\))' "${mkconf}"; then
+			sed -i -E 's/(^OPTIONS=\([^)]*[[:space:]])debug([[:space:]]|\))/\1!debug\2/' "${mkconf}"
+		fi
 	fi
+}
+
+configure_fast_boot_shutdown(){
+	local target_root="${1:-}"
+	echo "Optimisation des temps de boot & extinction (DefaultTimeoutStopSec=10s, NetworkManager-wait-online off)..."
+	mkdir -p "${target_root}/etc/systemd/system.conf.d"
+	cat << 'EOF' > "${target_root}/etc/systemd/system.conf.d/10-archx-fast-shutdown.conf"
+[Manager]
+DefaultTimeoutStopSec=10s
+EOF
+	if [ -n "${target_root}" ]; then
+		arch-chroot "${target_root}" systemctl disable NetworkManager-wait-online.service 2>/dev/null || true
+	else
+		systemctl disable NetworkManager-wait-online.service 2>/dev/null || true
+		systemctl daemon-reexec 2>/dev/null || true
+	fi
+}
+
+configure_pacman_maintenance(){
+	local target_root="${1:-}"
+	echo "Configuration du nettoyage automatique Pacman (paccache -rk2/-ruk0 + download-*) & commande archx-clean..."
+	mkdir -p "${target_root}/etc/systemd/system/paccache.service.d" "${target_root}/usr/local/bin"
+
+	cat << 'EOF' > "${target_root}/etc/systemd/system/paccache.service.d/10-archx-keep2.conf"
+[Service]
+ExecStart=
+ExecStart=/bin/sh -c 'find /var/cache/pacman/pkg/ -maxdepth 1 -name "download-*" -exec rm -rf {} + 2>/dev/null || true; /usr/bin/paccache -rk2; /usr/bin/paccache -ruk0'
+EOF
+
+	cat << 'EOF' > "${target_root}/usr/local/bin/archx-clean"
+#!/bin/bash
+# archx-clean — Complete Arch / CachyOS / AUR / Flatpak cache & orphan cleaner
+set -u
+
+run_root(){
+	if [ "$(id -u)" -eq 0 ]; then
+		"$@"
+	else
+		sudo "$@"
+	fi
+}
+
+target_user="${SUDO_USER:-}"
+if [ -z "${target_user}" ] && [ "$(id -u)" -ne 0 ]; then
+	target_user="$(id -un)"
+elif [ -z "${target_user}" ]; then
+	target_user=$(awk -F: '$3 >= 1000 && $3 < 60000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+fi
+
+run_as_user(){
+	if [ -z "${target_user}" ]; then
+		return 0
+	elif [ "$(id -un)" = "${target_user}" ]; then
+		bash -c "$1"
+	else
+		su - "${target_user}" -c "$1"
+	fi
+}
+
+before_pkg=$(du -sh /var/cache/pacman/pkg 2>/dev/null | awk '{print $1}')
+echo "=============================================================================="
+echo " archx-clean — Nettoyage complet Pacman / AUR / Orphelins / Flatpak"
+echo "=============================================================================="
+echo " Taille actuelle /var/cache/pacman/pkg : ${before_pkg:-?}"
+
+echo ""
+echo ":: [1/5] Nettoyage des fichiers/dossiers temporaires corrompus (download-*)..."
+run_root find /var/cache/pacman/pkg/ -maxdepth 1 -name "download-*" -exec rm -rf {} + 2>/dev/null || true
+
+echo ":: [2/5] Nettoyage du cache Pacman (paccache -rk2 & -ruk0)..."
+if command -v paccache >/dev/null 2>&1; then
+	run_root paccache -rk2 || true
+	run_root paccache -ruk0 || true
+else
+	run_root pacman -Sc --noconfirm || true
+fi
+
+echo ":: [3/5] Nettoyage du cache de compilation AUR (yay / paru)..."
+if [ -n "${target_user}" ]; then
+	if command -v yay >/dev/null 2>&1; then
+		run_as_user "yay -Sc --noconfirm" 2>/dev/null || true
+	fi
+	if command -v paru >/dev/null 2>&1; then
+		run_as_user "paru -Sc --noconfirm" 2>/dev/null || true
+	fi
+fi
+
+echo ":: [4/5] Suppression des dépendances orphelines..."
+orphans=$(pacman -Qdtq 2>/dev/null || true)
+if [ -n "${orphans}" ]; then
+	# shellcheck disable=SC2086
+	run_root pacman -Rns --noconfirm ${orphans} || true
+else
+	echo "   Aucune dépendance orpheline."
+fi
+
+echo ":: [5/5] Nettoyage des runtimes Flatpak inutilisés..."
+if command -v flatpak >/dev/null 2>&1; then
+	flatpak uninstall --unused -y 2>/dev/null || run_root flatpak uninstall --unused -y 2>/dev/null || true
+fi
+
+after_pkg=$(du -sh /var/cache/pacman/pkg 2>/dev/null | awk '{print $1}')
+echo ""
+echo "=============================================================================="
+echo " Nettoyage terminé ! /var/cache/pacman/pkg : ${before_pkg:-?} -> ${after_pkg:-?}"
+echo "=============================================================================="
+EOF
+	chmod 755 "${target_root}/usr/local/bin/archx-clean"
+}
+
+run_archx_clean(){
+	if [ ! -x /usr/local/bin/archx-clean ]; then
+		configure_pacman_maintenance ""
+	fi
+	/usr/local/bin/archx-clean
 }
 
 # ------------------------------------------------------------------------------
@@ -477,19 +602,21 @@ exit 0
 EOF
 	chmod 755 "${target_root}/usr/local/bin/archx-scx-switch"
 
-	# Unified game launch wrapper for Steam / Lutris / Heroic (Wayland, NGX DLSS4, Smooth Motion, HDR, PRIME, GameMode)
+	# Unified game launch wrapper for Steam / Lutris / Heroic (Wayland, NGX DLSS4, Smooth Motion, HDR, VRR FPS cap, PRIME, GameMode)
 	cat << 'EOF' > "${target_root}/usr/local/bin/archx-game"
 #!/bin/bash
 # archx-game — Unified game launch wrapper (Steam / Lutris / Heroic)
 # Examples:
 #   archx-game %command%
-#   archx-game --dlss4 --smooth --hdr %command%
-#   archx-game --hud --x11 %command%
+#   archx-game --dlss4 --smooth --hdr --fps 295 %command%
+#   archx-game --hud --no-ntsync --x11 %command%
 use_wayland=1
 use_smooth=0
 use_dlss4=0
 use_hdr=0
 use_hud=0
+use_no_ntsync=0
+fps_limit=""
 use_prime=1
 use_gamemode=1
 
@@ -499,6 +626,26 @@ while [ "$#" -gt 0 ]; do
 		--dlss4)       use_dlss4=1; shift ;;
 		--hdr)         use_hdr=1; shift ;;
 		--hud)         use_hud=1; shift ;;
+		--no-ntsync)   use_no_ntsync=1; shift ;;
+		--fps)
+			if [ -n "${2:-}" ] && [[ "${2}" =~ ^[0-9]+$ ]]; then
+				fps_limit="${2}"
+				shift 2
+			else
+				echo "Erreur : --fps requiert un entier positif (ex: --fps 295)." >&2
+				exit 1
+			fi
+		;;
+		--fps=*)
+			fps_val="${1#--fps=}"
+			if [[ "${fps_val}" =~ ^[0-9]+$ ]]; then
+				fps_limit="${fps_val}"
+				shift
+			else
+				echo "Erreur : --fps requiert un entier positif (ex: --fps=295)." >&2
+				exit 1
+			fi
+		;;
 		--x11)         use_wayland=0; shift ;;
 		--no-prime)    use_prime=0; shift ;;
 		--no-gamemode) use_gamemode=0; shift ;;
@@ -506,11 +653,19 @@ while [ "$#" -gt 0 ]; do
 			cat << 'HLP'
 Usage: archx-game [options] <command...>
 
+Default behavior (no flags):
+  • Enables native Proton Wayland driver (PROTON_ENABLE_WAYLAND=1)
+  • Enables NVIDIA NGX auto-updater for DLSS DLLs (PROTON_ENABLE_NGX_UPDATER=1)
+  • Auto-wraps with prime-run on hybrid Optimus GPUs
+  • Wraps with gamemoderun (auto-switches scx_lavd + TUXEDO TCC Custom-Perf)
+
 Options:
   --dlss4        Force latest DLSS 4 Transformer model / Preset K via NVAPI DRS override
   --smooth       Enable NVIDIA Smooth Motion driver frame generation (NVPRESENT_ENABLE_SMOOTH_MOTION=1)
   --hdr          Enable Wayland HDR (PROTON_ENABLE_HDR=1, DXVK_HDR=1)
+  --fps <N>      Cap DXVK & VKD3D frame rate to N FPS (e.g. --fps 295 for 300 Hz VRR)
   --hud          Enable MangoHud performance overlay
+  --no-ntsync    Disable NTSYNC fallback for older games (PROTON_NO_NTSYNC=1)
   --x11          Disable native Proton Wayland driver (fallback to XWayland)
   --no-prime     Do not auto-wrap with prime-run on hybrid GPUs
   --no-gamemode  Do not wrap with gamemoderun
@@ -518,7 +673,8 @@ Options:
 
 Steam launch examples:
   archx-game %command%
-  archx-game --dlss4 --smooth --hdr %command%
+  archx-game --dlss4 --smooth --hdr --fps 295 %command%
+  archx-game --hud --fps 144 %command%
 HLP
 			exit 0
 		;;
@@ -528,7 +684,7 @@ HLP
 done
 
 if [ "$#" -eq 0 ]; then
-	echo "Usage: archx-game [--dlss4] [--smooth] [--hdr] [--hud] [--x11] <command...>" >&2
+	echo "Usage: archx-game [--dlss4] [--smooth] [--hdr] [--fps N] [--hud] [--no-ntsync] [--x11] <command...>" >&2
 	exit 1
 fi
 
@@ -546,6 +702,13 @@ fi
 if [ "${use_hdr}" = "1" ]; then
 	export PROTON_ENABLE_HDR=1
 	export DXVK_HDR=1
+fi
+if [ -n "${fps_limit}" ]; then
+	export DXVK_FRAME_RATE="${fps_limit}"
+	export VKD3D_FRAME_RATE="${fps_limit}"
+fi
+if [ "${use_no_ntsync}" = "1" ]; then
+	export PROTON_NO_NTSYNC=1
 fi
 
 cmd=("$@")
@@ -2129,8 +2292,8 @@ install_kvm_libvirt_suite(){
 	local target_user="${2:-}"
 	local with_gnome_boxes="${3:-0}"
 
-	echo "Installation de la suite Virtualisation QEMU/KVM + libvirt + virt-manager + bridge/NAT virbr0 + swtpm..."
-	local kvm_core="qemu-full libvirt virt-manager virt-viewer edk2-ovmf dnsmasq vde2 openbsd-netcat dmidecode swtpm iptables nftables"
+	echo "Installation de la suite Virtualisation QEMU/KVM + libvirt + virt-manager + virtiofsd + bridge/NAT virbr0 + swtpm..."
+	local kvm_core="qemu-full libvirt virt-manager virt-viewer virtiofsd edk2-ovmf dnsmasq vde2 openbsd-netcat dmidecode swtpm iptables nftables"
 	local kvm_extras="libguestfs libvirt-dbus"
 	[ "${with_gnome_boxes}" = "1" ] && kvm_extras="${kvm_extras} gnome-boxes"
 
@@ -2569,7 +2732,18 @@ run_archx_diagnostics(){
 		printf " %b Steam Download Booster (steam_dev.cfg) : présent\n" "${c_ok}"
 	fi
 	if grep -q '^MAKEFLAGS="-j\$(nproc)"' /etc/makepkg.conf 2>/dev/null; then
-		printf " %b makepkg multi-cœurs : MAKEFLAGS=\"-j\$(nproc)\" actif\n" "${c_ok}"
+		local mk_extra=""
+		grep -q "^PKGEXT='\.pkg\.tar'" /etc/makepkg.conf 2>/dev/null && mk_extra=" + PKGEXT=.pkg.tar"
+		printf " %b makepkg optimisé : MAKEFLAGS=\"-j\$(nproc)\"%s\n" "${c_ok}" "${mk_extra}"
+	fi
+	if [ -f /etc/systemd/system.conf.d/10-archx-fast-shutdown.conf ]; then
+		printf " %b Extinction rapide systemd : DefaultTimeoutStopSec=10s actif\n" "${c_ok}"
+	fi
+	if ! systemctl is-enabled --quiet NetworkManager-wait-online.service 2>/dev/null; then
+		printf " %b Boot réseau rapide : NetworkManager-wait-online désactivé\n" "${c_ok}"
+	fi
+	if [ -x /usr/local/bin/archx-clean ] && [ -f /etc/systemd/system/paccache.service.d/10-archx-keep2.conf ]; then
+		printf " %b Maintenance cache Pacman/AUR : paccache -rk2/-ruk0 & archx-clean prêts\n" "${c_ok}"
 	fi
 
 	# 7. GPU NVIDIA + Podman CDI + Toolbox/Distrobox
@@ -2604,7 +2778,11 @@ run_archx_diagnostics(){
 
 	# 8. Virtualization (virbr0, libvirtd, Cockpit, VMware)
 	if ip link show virbr0 &>/dev/null; then
-		printf " %b Libvirt Bridge NAT : virbr0 actif\n" "${c_ok}"
+		local vfs_str=""
+		if command -v virtiofsd >/dev/null 2>&1 || [ -x /usr/lib/virtiofsd ]; then
+			vfs_str=" + virtiofsd"
+		fi
+		printf " %b Libvirt Bridge NAT : virbr0 actif%s\n" "${c_ok}" "${vfs_str}"
 	else
 		printf " %b Libvirt Bridge NAT : virbr0 inactif\n" "${c_warn}"
 	fi

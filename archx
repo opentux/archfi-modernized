@@ -87,6 +87,7 @@ Usage:
   archx                       Auto-detect mode (Live ISO -> Install Menu | Installed OS -> Post-Install)
   archx --post                Launch Post-Installation & Maintenance menu directly
   archx --check | --diag      Run complete post-boot health & configuration check
+  archx --clean               Clean Pacman/AUR caches (download-*, paccache -rk2/-ruk0), orphans & Flatpak
   archx --chroot | --rescue   Mount an existing Arch install (Btrfs/LUKS/ESP) & open arch-chroot
   archx --snapshot-pkglist [d] Export installed package lists (repo/AUR/Flatpak) & key configs
   archx --stellaris-gnome     Launch Full-Auto TUXEDO Stellaris (GNOME Wayland)
@@ -118,6 +119,9 @@ EOF
 		;;
 		"--check" | "--diag")
 			mode="check"
+		;;
+		"--clean")
+			mode="clean"
 		;;
 		"--chroot" | "--rescue")
 			mode="chroot"
@@ -275,6 +279,11 @@ fi
 
 if [ "${mode}" = "check" ]; then
 	run_archx_diagnostics
+	exit 0
+fi
+
+if [ "${mode}" = "clean" ]; then
+	run_archx_clean
 	exit 0
 fi
 

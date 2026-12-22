@@ -1166,9 +1166,16 @@ EOF
 		configure_snapper_root "/mnt"
 	fi
 
+	# Enable monthly btrfs-scrub on standard Btrfs (only when checksums/CoW are enabled, never in Lab nodatasum/nodatacow mode)
+	if [ "${btrfs_root_subvols:-0}" = "1" ] && [[ "${btrfs_opts:-}" != *"nodatacow"* ]] && [[ "${btrfs_opts:-}" != *"nodatasum"* ]]; then
+		arch-chroot /mnt systemctl enable btrfs-scrub@-.timer 2>/dev/null || true
+	fi
+
 	apply_adios_ioscheduler "/mnt"
 	configure_zram "/mnt"
 	configure_journald_limit "/mnt"
+	configure_fast_boot_shutdown "/mnt"
+	configure_pacman_maintenance "/mnt"
 	configure_earlyoom "/mnt"
 	configure_intel_thermald "/mnt"
 	configure_scx_loader "/mnt"
