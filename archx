@@ -4,7 +4,7 @@
 # License: GPLv3 (Originally inspired by MatMoul's archfi/archdi)
 # ==============================================================================
 
-apptitle="archx — Arch / CachyOS Unified 100% UEFI Suite (2026)"
+apptitle="archx — Arch / CachyOS Unified 100% UEFI Suite ($(date +%Y))"
 scriptdir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Locate modular lib/ directory
